@@ -14,6 +14,7 @@ use Illuminate\Notifications\Messages\MailMessage;
 
 /**
  * With a warning, it goes to the failure channels: then it is sent at most once a day until a run has no warning again.
+ * A failed upload is a warning too: the local archive is a usable backup, but the remote copy is missing.
  */
 class BackupSuccess extends CustomEmailNotification implements ThrottledNotification
 {
@@ -25,7 +26,7 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
 
     public ?string $url = null;
 
-    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null)
+    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null, public bool $uploadFailed = false)
     {
         $this->onQueue('high');
         $resource = $backup->targetResource();
@@ -46,26 +47,74 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
         return NotificationThrottle::FAILURE_REMINDER_INTERVAL_MINUTES;
     }
 
+    public function mailResource(object $notifiable): ?Model
+    {
+        return $this->backup->targetResource();
+    }
+
+    public function mailAbility(): string
+    {
+        return $this->warning ? 'viewSensitive' : 'view';
+    }
+
     public function via(object $notifiable): array
     {
         return $notifiable->getEnabledChannels($this->warning ? 'backup_failure' : 'backup_success');
     }
 
-    public function summary(): string
+    /**
+     * @return 'error'|'warning'|'success'
+     */
+    private function level(): string
     {
+        return match (true) {
+            $this->uploadFailed => 'error',
+            filled($this->warning) => 'warning',
+            default => 'success',
+        };
+    }
+
+    public function title(): string
+    {
+        return match ($this->level()) {
+            'error' => 'Storage backup upload failed',
+            'warning' => 'Storage backup succeeded with a warning',
+            'success' => 'Storage backup successful',
+        };
+    }
+
+    public function summary(bool $withWarning = true): string
+    {
+        $warning = $withWarning ? $this->warning : null;
+        if ($this->uploadFailed) {
+            return rtrim("Storage backup of {$this->target} ({$this->resourceName}) was created on the server, but the upload to the backup storage failed. The local archive is kept. {$warning}");
+        }
+
         $summary = "Storage backup of {$this->target} ({$this->resourceName}) was successful.";
 
-        return $this->warning ? $summary." Warning: {$this->warning}" : $summary;
+        return $warning ? $summary." Warning: {$warning}" : $summary;
     }
 
     public function toMail(): MailMessage
     {
+        return $this->mail(withWarning: true);
+    }
+
+    public function toMailWithoutOutput(object $notifiable): MailMessage
+    {
+        return $this->mail(withWarning: false);
+    }
+
+    private function mail(bool $withWarning): MailMessage
+    {
         $mail = new MailMessage;
-        $mail->subject($this->warning
-            ? "Coolify: Storage backup succeeded with a warning for {$this->resourceName}"
-            : "Coolify: Storage backup successfully done for {$this->resourceName}");
+        $mail->subject(match ($this->level()) {
+            'error' => "Coolify: Storage backup upload failed for {$this->resourceName}",
+            'warning' => "Coolify: Storage backup succeeded with a warning for {$this->resourceName}",
+            'success' => "Coolify: Storage backup successfully done for {$this->resourceName}",
+        });
         $mail->view('emails.volume-backup-result', [
-            'summary' => $this->summary(),
+            'summary' => $this->summary($withWarning),
             'frequency' => $this->frequency,
             'url' => $this->url,
         ]);
@@ -76,9 +125,17 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     public function toDiscord(): DiscordMessage
     {
         $message = new DiscordMessage(
-            title: $this->warning ? ':warning: Storage backup succeeded with a warning' : ':white_check_mark: Storage backup successful',
+            title: match ($this->level()) {
+                'error' => ':cross_mark: ',
+                'warning' => ':warning: ',
+                'success' => ':white_check_mark: ',
+            }.$this->title(),
             description: $this->summary(),
-            color: $this->warning ? DiscordMessage::warningColor() : DiscordMessage::successColor(),
+            color: match ($this->level()) {
+                'error' => DiscordMessage::errorColor(),
+                'warning' => DiscordMessage::warningColor(),
+                'success' => DiscordMessage::successColor(),
+            },
         );
 
         $message->addField('Frequency', $this->frequency, true);
@@ -103,8 +160,8 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     public function toPushover(): PushoverMessage
     {
         return new PushoverMessage(
-            title: $this->warning ? 'Storage backup succeeded with a warning' : 'Storage backup successful',
-            level: $this->warning ? 'warning' : 'success',
+            title: $this->title(),
+            level: $this->level(),
             message: "{$this->summary()}<br/><br/><b>Frequency:</b> {$this->frequency}.",
             buttons: $this->url ? [['text' => 'Open resource in Coolify', 'url' => $this->url]] : [],
         );
@@ -113,9 +170,13 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     public function toSlack(): SlackMessage
     {
         return new SlackMessage(
-            title: $this->warning ? 'Storage backup succeeded with a warning' : 'Storage backup successful',
+            title: $this->title(),
             description: $this->summary()."\n\n*Frequency:* {$this->frequency}".($this->url ? "\n\n<{$this->url}|Open resource in Coolify>" : ''),
-            color: $this->warning ? SlackMessage::warningColor() : SlackMessage::successColor(),
+            color: match ($this->level()) {
+                'error' => SlackMessage::errorColor(),
+                'warning' => SlackMessage::warningColor(),
+                'success' => SlackMessage::successColor(),
+            },
         );
     }
 
@@ -123,12 +184,13 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     {
         return [
             'success' => true,
-            'message' => $this->warning ? 'Storage backup succeeded with a warning' : 'Storage backup successful',
+            'message' => $this->title(),
             'event' => 'volume_backup_success',
             'resource_name' => $this->resourceName,
             'storage' => $this->target,
             'frequency' => $this->frequency,
             'warning' => $this->warning,
+            'upload_failed' => $this->uploadFailed,
             'url' => $this->url,
         ];
     }

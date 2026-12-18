@@ -352,14 +352,19 @@ describe('workflow_job webhook', function () {
         Queue::assertPushed(ProvisionGithubRunnerJob::class, 1);
     });
 
-    it('does not start a new runner when the runner took another job with its own pending runner', function () {
+    it('does not start a new runner when the runner took another job with its own pending runner', function (GithubRunnerStatus $status) {
         $first = runnerTestExecution($this->githubApp, [
             'trigger_workflow_job_id' => 5001,
             'status' => GithubRunnerStatus::Idle,
             'server_id' => $this->server->id,
             'runner_name' => 'coolify-runner-a',
         ]);
-        $second = runnerTestExecution($this->githubApp, ['trigger_workflow_job_id' => 6001]);
+        $second = runnerTestExecution($this->githubApp, [
+            'trigger_workflow_job_id' => 6001,
+            'status' => $status,
+            'server_id' => $this->server->id,
+            'runner_name' => 'coolify-runner-b',
+        ]);
 
         sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'in_progress', [
             'id' => 6001,
@@ -369,8 +374,75 @@ describe('workflow_job webhook', function () {
         expect(GithubRunnerExecution::count())->toBe(2)
             ->and($first->fresh()->status)->toBe(GithubRunnerStatus::Running)
             ->and($first->fresh()->workflow_job_id)->toBe(6001)
-            ->and($second->fresh()->status)->toBe(GithubRunnerStatus::Queued);
+            ->and($second->fresh()->status)->toBe($status);
         Queue::assertNotPushed(ProvisionGithubRunnerJob::class);
+    })->with([
+        'provisioning' => [GithubRunnerStatus::Provisioning],
+        'idle' => [GithubRunnerStatus::Idle],
+    ]);
+
+    it('keeps the demand of the job the runner was started for when a job with an execution took the runner', function (int $attempts, GithubRunnerStatus $status) {
+        $first = runnerTestExecution($this->githubApp, [
+            'trigger_workflow_job_id' => 5001,
+            'workflow_job_id' => 5001,
+            'job_name' => 'build',
+            'status' => GithubRunnerStatus::Idle,
+            'server_id' => $this->server->id,
+            'runner_name' => 'coolify-runner-a',
+            'provision_attempts' => $attempts,
+        ]);
+        $second = runnerTestExecution($this->githubApp, ['trigger_workflow_job_id' => 6001, 'job_name' => 'test', 'status' => $status]);
+
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'in_progress', [
+            'id' => 6001,
+            'name' => 'test',
+            'runner_name' => 'coolify-runner-a',
+        ])->assertOk();
+
+        $replacement = GithubRunnerExecution::query()->where('trigger_workflow_job_id', 5001)->sole();
+        expect($second->fresh())->toBeNull()
+            ->and(GithubRunnerExecution::count())->toBe(2)
+            ->and($first->fresh()->status)->toBe(GithubRunnerStatus::Running)
+            ->and($first->fresh()->trigger_workflow_job_id)->toBe(6001)
+            ->and($replacement->status)->toBe(GithubRunnerStatus::Queued)
+            ->and($replacement->job_name)->toBe('build');
+        Queue::assertPushed(ProvisionGithubRunnerJob::class, fn ($job) => $job->executionId === $replacement->id);
+    })->with([
+        'first attempt' => [1],
+        'runner limit of the job reached' => [ProvisionGithubRunnerJob::MAX_ATTEMPTS],
+    ])->with([
+        'queued' => [GithubRunnerStatus::Queued],
+        'timed out' => [GithubRunnerStatus::TimedOut],
+        'failed' => [GithubRunnerStatus::Failed],
+    ]);
+
+    it('leaves no queued execution behind when both jobs end after a runner took the other job', function () {
+        $first = runnerTestExecution($this->githubApp, [
+            'trigger_workflow_job_id' => 5001,
+            'status' => GithubRunnerStatus::Idle,
+            'server_id' => $this->server->id,
+            'runner_name' => 'coolify-runner-a',
+            'provision_attempts' => 1,
+        ]);
+        runnerTestExecution($this->githubApp, ['trigger_workflow_job_id' => 6001]);
+
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'in_progress', [
+            'id' => 6001,
+            'runner_name' => 'coolify-runner-a',
+        ])->assertOk();
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'completed', [
+            'id' => 6001,
+            'runner_name' => 'coolify-runner-a',
+            'conclusion' => 'success',
+        ])->assertOk();
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'completed', [
+            'id' => 5001,
+            'conclusion' => 'cancelled',
+        ])->assertOk();
+
+        expect($first->fresh()->status)->toBe(GithubRunnerStatus::Completed)
+            ->and(GithubRunnerExecution::query()->where('trigger_workflow_job_id', 5001)->sole()->status)->toBe(GithubRunnerStatus::Cancelled)
+            ->and(GithubRunnerExecution::query()->where('status', GithubRunnerStatus::Queued)->exists())->toBeFalse();
     });
 
     it('does not start a new runner for a job whose runner was taken', function (Closure $setup, array $attributes) {
@@ -833,7 +905,7 @@ describe('cleanup and reconciliation', function () {
         ];
         Process::fake(['*' => Process::result(output: implode("\n", $lines))]);
 
-        (new ReconcileGithubRunnersJob)->handle();
+        (new ReconcileGithubRunnersJob($this->server->id))->handle();
 
         expect($stopped->fresh()->status)->toBe(GithubRunnerStatus::Failed)
             ->and($idle->fresh()->status)->toBe(GithubRunnerStatus::Cancelled)
@@ -842,6 +914,49 @@ describe('cleanup and reconciliation', function () {
         Queue::assertPushed(CleanupGithubRunnerJob::class, 3);
         Process::assertRan(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'docker rm -f -v coolify-runner-orphanuuid'));
         Process::assertDidntRun(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), "docker rm -f -v coolify-runner-{$healthy->uuid}"));
+    });
+
+    it('keeps the runners of another server on the same host', function (GithubRunnerStatus $status) {
+        Queue::fake();
+        $otherServer = runnerTestServer($this->team);
+        $otherConfig = runnerTestConfig($otherServer, $this->githubApp, ['labels' => ['other']]);
+        $execution = runnerTestExecution($this->githubApp, ['status' => $status, 'server_id' => $otherServer->id, 'github_runner_config_id' => $otherConfig->id, 'started_at' => now(), 'ready_at' => now()]);
+        $finished = runnerTestExecution($this->githubApp, ['status' => GithubRunnerStatus::Completed, 'server_id' => $otherServer->id]);
+
+        Process::fake(['*' => Process::result(output: implode("\n", [
+            "{$execution->uuid} coolify-runner-{$execution->uuid} running",
+            "{$finished->uuid} coolify-runner-{$finished->uuid} exited",
+        ]))]);
+
+        (new ReconcileGithubRunnersJob($otherServer->id))->handle();
+
+        expect($execution->fresh()->status)->toBe($status);
+        Process::assertDidntRun(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), "coolify-runner-{$execution->uuid}"));
+        Process::assertRan(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), "docker rm -f -v coolify-runner-{$finished->uuid}"));
+    })->with([
+        'provisioning' => [GithubRunnerStatus::Provisioning],
+        'idle' => [GithubRunnerStatus::Idle],
+        'running' => [GithubRunnerStatus::Running],
+    ]);
+
+    it('keeps the runners that another Coolify instance started on a shared host', function () {
+        Queue::fake();
+        $otherInstanceServerUuid = 'serverofanotherinstance';
+
+        Process::fake(['*' => Process::result(output: implode("\n", [
+            "otherrunning coolify-runner-otherrunning running {$otherInstanceServerUuid}",
+            "otherrunning coolify-runner-otherrunning-dind running {$otherInstanceServerUuid}",
+            "otherexited coolify-runner-otherexited exited {$otherInstanceServerUuid}",
+            "ownorphan coolify-runner-ownorphan running {$this->server->uuid}",
+            'legacyorphan coolify-runner-legacyorphan exited',
+        ]))]);
+
+        (new ReconcileGithubRunnersJob($this->server->id))->handle();
+
+        Process::assertDidntRun(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'coolify-runner-otherrunning'));
+        Process::assertDidntRun(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'coolify-runner-otherexited'));
+        Process::assertRan(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'docker rm -f -v coolify-runner-ownorphan'));
+        Process::assertRan(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'docker rm -f -v coolify-runner-legacyorphan'));
     });
 
     it('lets a late completed webhook replace a failure guessed from a stopped container', function () {
@@ -863,6 +978,77 @@ describe('cleanup and reconciliation', function () {
             ->and($execution->error_message)->toBeNull();
     });
 
+    it('cancels the workflow run of a job whose runner stopped and retries the runner removal', function () {
+        Queue::fake();
+        Process::fake();
+        Http::fake([
+            "https://api.github.com/app/installations/{$this->githubApp->installation_id}/access_tokens" => Http::response(['token' => 'installation-token'], 201),
+            'https://api.github.com/repos/acme/api/actions/jobs/5001' => Http::response(['id' => 5001, 'run_id' => 321, 'status' => 'in_progress']),
+            'https://api.github.com/repos/acme/api/actions/runs/321/cancel' => Http::response([], 202),
+            'https://api.github.com/orgs/acme/actions/runners/42' => Http::response(['message' => 'Bad request - Runner coolify-runner-x is currently running a job and cannot be deleted.'], 422),
+        ]);
+        $execution = runnerTestExecution($this->githubApp, [
+            'status' => GithubRunnerStatus::Failed,
+            'server_id' => $this->server->id,
+            'runner_id' => 42,
+            'workflow_job_id' => 5001,
+            'repository_full_name' => 'acme/api',
+            'started_at' => now()->subMinutes(3),
+        ]);
+
+        (new CleanupGithubRunnerJob($execution->id))->handle();
+
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && $request->url() === 'https://api.github.com/repos/acme/api/actions/runs/321/cancel');
+        Queue::assertPushed(DeregisterGithubRunnerJob::class, fn ($job) => $job->runnerId === 42 && $job->delay !== null);
+    });
+
+    it('does not cancel the workflow run of a completed job', function (GithubRunnerStatus $status, string $githubJobStatus) {
+        Queue::fake();
+        Process::fake();
+        Http::fake([
+            "https://api.github.com/app/installations/{$this->githubApp->installation_id}/access_tokens" => Http::response(['token' => 'installation-token'], 201),
+            'https://api.github.com/repos/acme/api/actions/jobs/5001' => Http::response(['id' => 5001, 'run_id' => 321, 'status' => $githubJobStatus]),
+            'https://api.github.com/orgs/acme/actions/runners/42' => Http::response(null, 204),
+        ]);
+        $execution = runnerTestExecution($this->githubApp, [
+            'status' => $status,
+            'server_id' => $this->server->id,
+            'runner_id' => 42,
+            'workflow_job_id' => 5001,
+            'repository_full_name' => 'acme/api',
+            'started_at' => now()->subMinutes(3),
+        ]);
+
+        (new CleanupGithubRunnerJob($execution->id))->handle();
+
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), '/cancel'));
+        Queue::assertNotPushed(DeregisterGithubRunnerJob::class);
+    })->with([
+        'reported by the webhook' => [GithubRunnerStatus::Completed, 'in_progress'],
+        'completed on GitHub' => [GithubRunnerStatus::TimedOut, 'completed'],
+    ]);
+
+    it('keeps a failure when the completed webhook reports the run that Coolify cancelled', function () {
+        Queue::fake();
+        $execution = runnerTestExecution($this->githubApp, [
+            'status' => GithubRunnerStatus::Failed,
+            'server_id' => $this->server->id,
+            'runner_name' => 'coolify-runner-late',
+            'error_message' => 'The runner container stopped before GitHub reported a job result.',
+        ]);
+
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'completed', [
+            'runner_name' => 'coolify-runner-late',
+            'conclusion' => 'cancelled',
+        ])->assertOk();
+
+        $execution->refresh();
+        expect($execution->status)->toBe(GithubRunnerStatus::Failed)
+            ->and($execution->conclusion)->toBe('cancelled')
+            ->and($execution->error_message)->toContain('runner container stopped');
+        Queue::assertNotPushed(CleanupGithubRunnerJob::class);
+    });
+
     it('times out queued jobs after the wait timeout and retries the others', function () {
         Queue::fake();
         Process::fake(['*' => Process::result(output: '')]);
@@ -882,7 +1068,7 @@ describe('cleanup and reconciliation', function () {
         $execution = runnerTestExecution($this->githubApp, ['status' => GithubRunnerStatus::Running, 'server_id' => $this->server->id, 'github_runner_config_id' => $this->config->id, 'started_at' => now()]);
         Process::fake(['*' => Process::result(errorOutput: 'Cannot connect to the Docker daemon', exitCode: 1)]);
 
-        (new ReconcileGithubRunnersJob)->handle();
+        (new ReconcileGithubRunnersJob($this->server->id))->handle();
 
         expect($execution->fresh()->status)->toBe(GithubRunnerStatus::Running);
         Queue::assertNotPushed(CleanupGithubRunnerJob::class);
@@ -897,6 +1083,7 @@ describe('server deletion', function () {
 
     it('deletes the runner configuration and executions of the server and lets the GitHub App be deleted', function () {
         Queue::fake();
+        Process::fake();
         $running = runnerTestExecution($this->githubApp, ['status' => GithubRunnerStatus::Running, 'server_id' => $this->server->id, 'github_runner_config_id' => $this->config->id, 'runner_id' => 42]);
         $provisioning = runnerTestExecution($this->githubApp, ['status' => GithubRunnerStatus::Provisioning, 'server_id' => $this->server->id, 'github_runner_config_id' => $this->config->id]);
         $completed = runnerTestExecution($this->githubApp, ['status' => GithubRunnerStatus::Completed, 'server_id' => $this->server->id, 'runner_id' => 41]);
@@ -944,6 +1131,18 @@ describe('server deletion', function () {
 
         Http::assertSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/orgs/acme/actions/runners/42'));
     })->with([204, 500]);
+
+    it('retries the runner removal while GitHub refuses it', function () {
+        Http::fake([
+            'https://api.github.com/app/installations/*' => Http::response(['token' => 'installation-token'], 201),
+            'https://api.github.com/orgs/acme/actions/runners/42' => Http::response(['message' => 'Runner is currently running a job and cannot be deleted.'], 422),
+        ]);
+        $job = (new DeregisterGithubRunnerJob($this->githubApp->id, 42))->withFakeQueueInteractions();
+
+        $job->handle();
+
+        $job->assertReleased(delay: DeregisterGithubRunnerJob::RETRY_DELAY_SECONDS);
+    });
 
     it('removes runners of servers deleted by older versions during reconciliation', function () {
         Queue::fake();

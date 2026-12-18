@@ -5,12 +5,14 @@ namespace App\Actions\Service;
 use App\Actions\Shared\EnsureContentFilesOnServer;
 use App\Events\ServiceStartFinished;
 use App\Jobs\NotifyResourceStoppedJob;
+use App\Jobs\ScanResourceImagesJob;
 use App\Jobs\ServerFilesFromServerJob;
 use App\Models\LocalFileVolume;
 use App\Models\LocalPersistentVolume;
 use App\Models\Service;
 use App\Models\ServiceApplication;
 use App\Models\ServiceDatabase;
+use App\Services\ImageScan\ImageStartPin;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Lorisleiva\Actions\Concerns\AsAction;
@@ -35,9 +37,6 @@ class StartService
         // Compose recreates the containers, so a status check can find them stopped for a moment.
         $service->applications()->get()->concat($service->databases()->get())
             ->each(fn (ServiceApplication|ServiceDatabase $part) => NotifyResourceStoppedJob::expectStop($part));
-        if ($this->shouldStopBeforeStarting($pullLatestImages, $stopBeforeStart)) {
-            StopService::run(service: $service, dockerCleanup: false);
-        }
         $service->saveComposeConfigs();
         $service->isConfigurationChanged(save: true);
         $service->applications()->get()->each->resetRestartLimit();
@@ -60,11 +59,18 @@ class StartService
             $commands[] = "echo 'Pulling images.'";
             $commands[] = "{$compose} pull < /dev/null";
         }
+        // After the pull: the scanned build of a "Pull latest" security update keeps the tag of the compose file.
+        $commands = array_merge($commands, ImageStartPin::commands(ImageStartPin::take($service), serverDockerConfigPrefix($service->server)));
         if ($service->networks()->count() > 0) {
             $commands[] = "echo 'Creating Docker network.'";
             $commands[] = "docker network inspect $service->uuid >/dev/null 2>&1 || docker network create --attachable $service->uuid";
         }
-        $commands = array_merge($commands, self::removeContainersWithRemovedVolumesCommands($service));
+        if ($this->shouldStopBeforeStarting($pullLatestImages, $stopBeforeStart)) {
+            // The stop removes every container, so no container keeps a deleted volume.
+            $commands = array_merge($commands, self::stopAfterImageCheckCommands($service, $compose));
+        } else {
+            $commands = array_merge($commands, self::removeContainersWithRemovedVolumesCommands($service));
+        }
         $commands[] = 'echo Starting service.';
         if (data_get($service, 'connect_to_docker_network')) {
             // Connect the created containers to the predefined network before they start. A container
@@ -80,7 +86,7 @@ class StartService
         } else {
             $commands[] = "{$compose} up -d --remove-orphans --force-recreate --build < /dev/null";
         }
-        $commands[] = "docker network connect $service->uuid coolify-proxy >/dev/null 2>&1 || true";
+        $commands[] = dockerProxyNetworkConnectCommand($service->uuid);
         $commands = array_merge($commands, $this->logDrainNetworkConnectCommands($service));
         if ($service->is_maintenance_enabled) {
             // Domains can change with the compose file, so the maintenance routes follow them.
@@ -91,7 +97,10 @@ class StartService
             }
         }
 
-        return remote_process($commands, $service->server, type_uuid: $service->uuid, callEventOnFinish: 'ServiceStartFinished', callEventData: ServiceStartFinished::dataFor($service), queue: deployment_queue());
+        $activity = remote_process($commands, $service->server, type_uuid: $service->uuid, callEventOnFinish: 'ServiceStartFinished', callEventData: ServiceStartFinished::dataFor($service), queue: deployment_queue());
+        ScanResourceImagesJob::dispatchAfterStart($service);
+
+        return $activity;
     }
 
     /**
@@ -110,6 +119,33 @@ class StartService
         $connectedNetworks = "docker container inspect --format '{{range \$name, \$_ := .NetworkSettings.Networks}}{{println \$name}}{{end}}' {$containerName}";
 
         return "{$connectedNetworks} | grep -qxF {$network} || docker network connect --alias {$containerName} {$network} {$containerName} || echo {$warning}";
+    }
+
+    /**
+     * Stops and removes the containers of the service, but only after Compose has every image on the
+     * server. `up --no-start --no-recreate` pulls (or builds) only the missing images and does not touch
+     * the running containers. If an image cannot be fetched, the script stops there and the service
+     * keeps running.
+     *
+     * @return list<string>
+     */
+    public static function stopAfterImageCheckCommands(Service $service, string $compose): array
+    {
+        $containers = $service->applications()->pluck('name')
+            ->concat($service->databases()->pluck('name'))
+            ->map(fn (string $name): string => "{$name}-{$service->uuid}")
+            ->values()
+            ->all();
+        if ($containers === []) {
+            return [];
+        }
+
+        return [
+            "echo 'Checking that all images are on the server.'",
+            "{$compose} up --no-start --no-recreate < /dev/null",
+            "echo 'Stopping service.'",
+            ...array_map(fn (string $command): string => "{$command} || true", StopService::stopContainersCommands($containers, $service->server)),
+        ];
     }
 
     /**

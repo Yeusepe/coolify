@@ -7,6 +7,7 @@ use App\Models\PrivateKey;
 use App\Models\Project;
 use App\Models\Server;
 use App\Models\Team;
+use App\Rules\ValidServerIp;
 use App\Support\ValidationPatterns;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Support\Collection;
@@ -198,6 +199,7 @@ class Index extends Component
 
             return $this->validateServer('localhost');
         } elseif ($this->selectedServerType === 'remote') {
+            $this->authorize('create', Server::class);
             $this->privateKeys = PrivateKey::ownedAndOnlySShKeys(['name'])->where('id', '!=', 0)->get();
             // Auto-select first key if available for better UX
             if ($this->privateKeys->count() > 0) {
@@ -220,7 +222,7 @@ class Index extends Component
     {
         return [
             'remoteServerName' => 'required|string',
-            'remoteServerHost' => 'required|string',
+            'remoteServerHost' => ['required', 'string', new ValidServerIp],
             'remoteServerPort' => 'required|integer|min:1|max:65535',
             'remoteServerUser' => ValidationPatterns::serverUsernameRules(),
         ];
@@ -290,6 +292,7 @@ class Index extends Component
             ]);
 
             $this->createdPrivateKey = $privateKey;
+            $this->privateKey = null;
             $this->currentState = 'create-server';
         } catch (\Exception $e) {
             $this->addError('privateKey', 'Failed to save private key: '.$e->getMessage());
@@ -339,8 +342,11 @@ class Index extends Component
         $this->authorizeCreatedServer();
 
         try {
-            // EC2 does not have `uptime` command, lol
-            instant_remote_process(['ls /'], $this->createdServer, true, disableMultiplexing: true);
+            Server::throttleValidation($this->createdServer->team_id, $this->createdServer->ip);
+            ['uptime' => $reachable, 'error' => $error] = $this->createdServer->validateConnection();
+            if (! $reachable) {
+                throw new \RuntimeException($error ?: 'The server is not reachable.');
+            }
 
             $this->createdServer->settings()->update([
                 'is_reachable' => true,
@@ -384,6 +390,10 @@ class Index extends Component
     public function handlePrerequisitesInstalled()
     {
         $this->authorizeCreatedServer();
+        // Only after validateServer() reached the server: this listener runs SSH commands without the validation limit.
+        if (! $this->createdServer->settings->is_reachable) {
+            return;
+        }
 
         try {
             // Revalidate prerequisites after installation completes

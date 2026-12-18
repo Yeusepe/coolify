@@ -56,6 +56,7 @@ it('saves the core report and notification markers before optional CWE enrichmen
         ...cveCheckRoutes([['id' => 'CVE-2026-12345', 'severity' => ['cvss' => 5.0], 'exploitation' => ['kev' => true], 'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'], 'affected' => []]]),
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => []]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'API']], 'runtimes' => [], 'containers' => [], 'warnings' => []]));
     $this->mock(CweService::class, function ($mock) use ($service, $server) {
         $mock->shouldReceive('enrich')->once()->andReturnUsing(function ($report) use ($service, $server) {
@@ -156,6 +157,7 @@ it('does not notify again for unchanged high severity matches', function () {
     expect($server->isFunctional())->toBeTrue();
     Http::preventStrayRequests();
     Http::fake([...cveCheckRoutes([['id' => 'CVE-2026-12345', 'title' => 'Example issue', 'severity' => ['cvss' => 9.1], 'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'], 'affected' => []]])]);
+    fakeQuietCveFeeds('enclave', 'zero-wire', 'cve-record');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'api']], 'runtimes' => [], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);
@@ -186,6 +188,7 @@ it('preserves positive exploitation signals and alerts when resolving low severi
         ]),
         'www.php.net/releases/*' => Http::response(['version' => '8.4.27']),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);
@@ -197,7 +200,7 @@ it('preserves positive exploitation signals and alerts when resolving low severi
     Notification::assertSentTimes(VulnerabilitiesFound::class, $expectedExploited ? 1 : 0);
     expect($report['findings'][0]['known_exploited'])->toBe($expectedExploited);
     expect($report['notified'])->toHaveCount($expectedExploited ? 1 : 0);
-    Http::assertSentCount(5);
+    Http::assertSentCount(6);
 })->with([
     'CVE.now exploited, Enclave unconfirmed' => [true, 'reported', true],
     'CVE.now exploited, Enclave public exploit' => [true, 'exploit_public', true],
@@ -216,6 +219,7 @@ it('keeps uncertain runtime advisories visible without urgent notifications', fu
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'title' => 'Review needed', 'severity' => ['cvss' => 9.8], 'affected' => [['product' => 'PHP', 'ranges' => []]]]),
         'www.php.net/releases/*' => Http::response(['version' => '8.4.27']),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire', 'cve-record');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => '8.4.27', 'container' => 'control']], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);

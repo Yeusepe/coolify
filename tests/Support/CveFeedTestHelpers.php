@@ -15,3 +15,19 @@ function cveCheckRoutes(array $entries): array
         'cve.now/api/v1/entries?*' => Http::response(['items' => $entries, 'missing' => []]),
     ];
 }
+
+/**
+ * Fakes the optional feeds that a test does not care about with empty answers, so the check makes no real request.
+ * Call it after the test's own Http::fake(), and only for feeds that the test does not fake itself.
+ */
+function fakeQuietCveFeeds(string ...$feeds): void
+{
+    $routes = [
+        'zero-wire' => ['radar.cloudflare.com/zero-wire/feed*' => Http::response(['version' => 'https://jsonfeed.org/version/1.1', 'items' => []])],
+        'enclave' => ['api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T00:00:00Z', 'threats' => []])],
+        'cve-record' => ['raw.githubusercontent.com/CVEProject/*' => Http::response('', 404)],
+        'cve-entries' => ['cve.now/api/v1/entries*' => Http::response('', 404)],
+    ];
+
+    Http::fake(array_merge(...array_map(fn (string $feed): array => $routes[$feed], $feeds)));
+}

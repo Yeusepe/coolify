@@ -2,7 +2,7 @@
     <x-slot:title>{{ $server->name }} > Source scanning | racconify</x-slot>
     <livewire:server.navbar :server="$server" />
     <div class="server-settings-workspace application-settings-workspace mt-4 grid w-full min-w-0 gap-8 lg:mt-0 xl:grid-cols-[210px_minmax(0,1fr)]">
-        <x-server.sidebar :server="$server" activeMenu="security" />
+        <x-server.sidebar :server="$server" activeMenu="security" activeSubMenu="source-scanning" />
         <div class="application-settings-form flex min-w-0 flex-col gap-6">
             <x-application.settings-section title="Source scanning" helper="Review potential weaknesses in your applications' GitHub source.">
                 <x-slot:actions><x-forms.button wire:click="scan" :disabled="$pending || !$enabled">{{ $pending ? 'Scan in progress' : 'Scan now' }}</x-forms.button></x-slot:actions>

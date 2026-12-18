@@ -23,7 +23,7 @@ class VulnerabilitiesFound extends CustomEmailNotification
 
     private function url(): string
     {
-        return base_url().'/server/'.$this->server->uuid.'/security/vulnerabilities';
+        return base_url().'/server/'.$this->server->uuid.'/security/cve-now';
     }
 
     private function description(): string

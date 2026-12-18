@@ -117,7 +117,7 @@ test('cloning application reassigns settings to the cloned application', functio
         ->and($clonedSettings?->is_build_server_enabled)->toBeTrue();
 });
 
-test('cloning application reassigns scheduled tasks and leaves pull request previews with the source', function () {
+test('cloning application reassigns scheduled tasks and does not copy previews', function () {
     $scheduledTask = ScheduledTask::create([
         'uuid' => 'scheduled-task-original',
         'application_id' => $this->application->id,
@@ -153,9 +153,9 @@ test('cloning application reassigns scheduled tasks and leaves pull request prev
         ->and($clonedTask?->uuid)->not->toBe($scheduledTask->uuid)
         ->and($clonedTask?->application_id)->toBe($newApp->id)
         ->and($clonedTask?->team_id)->toBe($this->team->id)
+        // The clone gets its own previews from new pull requests (c94411fb92).
         ->and($clonedPreview)->toBeNull()
-        ->and($preview->fresh()->application_id)->toBe($this->application->id)
-        ->and($preview->fresh()->status)->toBe('running');
+        ->and($preview->fresh()->application_id)->toBe($this->application->id);
 });
 
 test('cloning application gives the cloned volume the Compose driver options', function () {

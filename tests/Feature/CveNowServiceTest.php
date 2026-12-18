@@ -41,6 +41,7 @@ it('matches installed package versions without exporting container settings', fu
         'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'],
         'affected' => [['ecosystem' => 'npm', 'package' => 'example', 'ranges' => [['introduced' => '0', 'fixed' => '1.0.1']]]],
     ]])]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
     $inventory = ['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'api']], 'runtimes' => [], 'warnings' => []];
 
     $report = app(CveNowService::class)->check($inventory);
@@ -167,6 +168,7 @@ it('recognizes patched runtime releases when following the official advisory CDN
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response('', 302, ['Location' => 'https://f9gkulwameaj0boi.public.blob.vercel-storage.com/public/entries/CVE-2026-12345.json']),
         'f9gkulwameaj0boi.public.blob.vercel-storage.com/public/entries/CVE-2026-12345.json' => Http::response(['id' => 'CVE-2026-12345', 'title' => 'Node issue', 'severity' => ['cvss' => 9.1], 'affected' => [['package' => 'node', 'ranges' => [['introduced' => '23.0.0', 'fixed' => '24.22.1']]]]]),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'node', 'version' => $version, 'container' => 'api']]]);
 
@@ -186,6 +188,7 @@ it('restores missing release boundaries from the published CNA record', function
             ]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => $installed, 'container' => 'control']]]);
 
@@ -200,12 +203,13 @@ it('retains an uncertain advisory when its missing primary boundaries cannot be 
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'affected' => [['product' => 'node', 'ranges' => [['introduced' => '4.0']]]]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'node', 'version' => '24.22.1', 'container' => 'api']]]);
 
     expect($report['findings'])->toHaveCount(1);
     expect($report['findings'][0]['kind'])->toBe('Technology advisory. Check vendor applicability');
-    Http::assertSentCount(3);
+    Http::assertSentCount(5);
 });
 
 it('binds a reviewed fix to the exact image and keeps it visible separately', function () {
@@ -261,6 +265,7 @@ it('enriches matching advisory IDs and aliases without uploading inventory or du
         ]]),
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat(['aliases' => ['GHSA-abcd-1234-5678'], 'stage' => $stage]), enclaveCveThreat(['cveId' => 'ZDI-CAN-33367', 'products' => ['Linux'], 'affected' => []])]]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $inventory = ['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'private-container']], 'runtimes' => []];
     $service = app(CveNowService::class);
 
@@ -271,7 +276,7 @@ it('enriches matching advisory IDs and aliases without uploading inventory or du
     expect($report['findings'][0])->toMatchArray(['id' => $id, 'known_exploited' => $exploited, 'score' => 5.0, 'enclave' => ['url' => 'https://app.enclave.ai/threat-feed/CVE-2026-12345', 'id' => 'CVE-2026-12345', 'stage' => $stage, 'ransomware' => true]]);
     expect($report['enclave_updated_at'])->toBe('2026-11-01T12:00:00Z');
     Http::assertSent(fn ($request) => $request->url() === 'https://api.enclave.ai/v1/threats' && $request->method() === 'GET' && $request->data() === []);
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 })->with([
     'confirmed CVE' => ['CVE-2026-12345', 'exploited', true],
     'unconfirmed alias' => ['GHSA-abcd-1234-5678', 'reported', false],
@@ -288,6 +293,7 @@ it('discovers runtime threats absent from CVE.now and uses primary version bound
             'containers' => ['cna' => ['affected' => [['product' => 'PHP', 'versions' => [['status' => 'affected', 'version' => '8.4.0', 'lessThan' => '8.4.27']]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => $version, 'container' => 'control'], ['name' => 'php', 'version' => $version, 'container' => 'api']]]);
 
@@ -295,7 +301,7 @@ it('discovers runtime threats absent from CVE.now and uses primary version bound
     if ($count) {
         expect($report['findings'][0])->toMatchArray(['kind' => 'Runtime version range match', 'fixed' => ['8.4.27'], 'contexts' => ['control', 'api'], 'url' => 'https://app.enclave.ai/threat-feed/CVE-2026-12345', 'known_exploited' => true, 'advisory_modified_at' => '2026-11-01T12:00:00Z']);
     }
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 })->with(['affected' => ['8.4.26', 1], 'fixed boundary' => ['8.4.27', 0], 'new branch' => ['8.5.12', 0]]);
 
 it('keeps Enclave runtime threats review-only when primary boundaries cannot be verified', function () {
@@ -305,12 +311,13 @@ it('keeps Enclave runtime threats review-only when primary boundaries cannot be 
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat()]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']]]);
 
     expect($report['findings'])->toHaveCount(1);
     expect($report['findings'][0])->toMatchArray(['kind' => 'Technology advisory. Check vendor applicability', 'fixed' => []]);
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 });
 
 it('merges overlapping runtime advisories and ignores unrelated product names', function (string $id) {
@@ -321,6 +328,7 @@ it('merges overlapping runtime advisories and ignores unrelated product names', 
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat(['aliases' => ['GHSA-abcd-1234-5678']]), enclaveCveThreat(['cveId' => 'CVE-2026-12346', 'products' => ['YouPHPTube'], 'affected' => [['product' => 'YouPHPTube']]])]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']]]);
 
@@ -340,6 +348,7 @@ it('resolves uncertain runtime aliases using authoritative ranges discovered thr
             'containers' => ['cna' => ['affected' => [['product' => 'PHP', 'versions' => [['status' => 'affected', 'version' => '8.4.0', 'lessThan' => '8.4.27']]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => $version, 'container' => 'control'], ['name' => 'php', 'version' => $version, 'container' => 'api']]]);
 
@@ -347,7 +356,7 @@ it('resolves uncertain runtime aliases using authoritative ranges discovered thr
     if ($count) {
         expect($report['findings'][0])->toMatchArray(['id' => 'GHSA-abcd-1234-5678', 'kind' => 'Runtime version range match', 'fixed' => ['8.4.27'], 'contexts' => ['control', 'api'], 'url' => 'https://cve.now/GHSA-abcd-1234-5678', 'known_exploited' => true]);
     }
-    Http::assertSentCount(4);
+    Http::assertSentCount(5);
 })->with(['confirmed affected' => ['8.4.26', 1], 'confirmed patched' => ['8.4.27', 0]]);
 
 it('retains CVE.now findings with a visible warning when Enclave fails validation or availability', function (array $body, int $status) {
@@ -358,6 +367,7 @@ it('retains CVE.now findings with a visible warning when Enclave fails validatio
         ]]),
         'api.enclave.ai/v1/threats' => Http::response($body, $status, ['Location' => 'http://127.0.0.1/secrets']),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0']]]);
 
@@ -365,7 +375,7 @@ it('retains CVE.now findings with a visible warning when Enclave fails validatio
     expect($report['error'])->toBeNull();
     expect($report['enclave_updated_at'])->toBeNull();
     expect($report['warnings'])->toContain('Enclave threat intelligence is unavailable. CVE.now results are retained; exploitation signals may be incomplete.');
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 })->with([
     'unavailable' => [[], 503],
     'redirect' => [[], 302],

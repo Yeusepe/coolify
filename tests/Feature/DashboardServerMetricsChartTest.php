@@ -84,10 +84,9 @@ it('does not run SSH for an unreachable server when loading dashboard metrics', 
 });
 
 it('loads dashboard metrics over SSH for a reachable server', function () {
-    Process::fake(['*' => Process::result(output: implode("\x1e", [
-        '[{"time":1700000000000,"percent":12.5}]',
-        '[{"time":1700000000000,"usedPercent":40}]',
-    ]))]);
+    // One batched command answers both metrics, separated by a record separator.
+    $sample = '[{"time":1700000000000,"percent":12.5,"usedPercent":40}]';
+    Process::fake(['*' => Process::result(output: $sample."\x1e".$sample)]);
 
     $server = Server::factory()->create([
         'team_id' => $this->team->id,

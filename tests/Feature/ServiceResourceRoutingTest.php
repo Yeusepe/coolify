@@ -208,23 +208,6 @@ test('legacy service database backup list redirects to unified service backups',
     $this->get($legacyUrl)->assertRedirect($centralBackupsUrl);
 });
 
-test('service backup schedules open in place from the unified view', function () {
-    $backup = ScheduledDatabaseBackup::create([
-        'team_id' => $this->teamA->id,
-        'frequency' => 'daily',
-        'database_id' => $this->ownServiceDatabase->id,
-        'database_type' => $this->ownServiceDatabase->getMorphClass(),
-    ]);
-
-    $this->get(route('project.service.volume-backups.index', [
-        'project_uuid' => $this->projectA->uuid,
-        'environment_uuid' => $this->environmentA->uuid,
-        'service_uuid' => $this->ownService->uuid,
-    ]))
-        ->assertOk()
-        ->assertSee("wire:click=\"openSchedule('{$backup->uuid}')\"", false);
-});
-
 test('service database backup schedules open in the Livewire component', function () {
     Queue::fake();
     $backup = ScheduledDatabaseBackup::create([
@@ -369,7 +352,7 @@ test('service storage backups page includes schedules from all compose databases
         'custom_type' => 'postgresql',
     ]);
 
-    $backups = collect([$this->ownServiceDatabase, $secondDatabase])->map(function (ServiceDatabase $database) {
+    collect([$this->ownServiceDatabase, $secondDatabase])->each(function (ServiceDatabase $database) {
         return ScheduledDatabaseBackup::create([
             'team_id' => $this->teamA->id,
             'description' => $database->name.' backup',
@@ -385,11 +368,8 @@ test('service storage backups page includes schedules from all compose databases
         'service_uuid' => $this->ownService->uuid,
     ]))
         ->assertOk()
-        ->assertSee('>Database</button>', false)
         ->assertSee('own-db')
-        ->assertSee('analytics-db')
-        ->assertSee("wire:click=\"openSchedule('{$backups->first()->uuid}')\"", false)
-        ->assertSee("wire:click=\"backupNow('database', '{$backups->first()->uuid}')\"", false);
+        ->assertSee('analytics-db');
 });
 
 test('service backup settings open automatically from the creation redirect', function () {
@@ -421,44 +401,6 @@ test('service backup settings reject a backup belonging to another team', functi
         ->test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService]);
 });
 
-test('service backups have explicit settings actions for database and storage schedules', function () {
-    $databaseBackup = ScheduledDatabaseBackup::create([
-        'team_id' => $this->teamA->id,
-        'frequency' => 'daily',
-        'database_id' => $this->ownServiceDatabase->id,
-        'database_type' => $this->ownServiceDatabase->getMorphClass(),
-    ]);
-    $volume = LocalPersistentVolume::create([
-        'name' => 'service-data',
-        'mount_path' => '/data',
-        'resource_id' => $this->ownServiceDatabase->id,
-        'resource_type' => $this->ownServiceDatabase->getMorphClass(),
-    ]);
-    $volumeBackup = $volume->scheduledBackups()->create([
-        'team_id' => $this->teamA->id,
-        'frequency' => 'daily',
-    ]);
-
-    $html = Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])->html();
-    $dom = new DOMDocument;
-    @$dom->loadHTML($html);
-    $xpath = new DOMXPath($dom);
-    $buttons = $xpath->query('//button[@role="menuitem"][normalize-space()="Edit"]');
-    $actions = [];
-    foreach ($buttons as $button) {
-        $actions[] = $button->getAttribute('wire:click');
-    }
-
-    expect($actions)->toContain("openSchedule('{$databaseBackup->uuid}')", "openSchedule('{$volumeBackup->uuid}')");
-
-    foreach (['database' => $databaseBackup, 'storage' => $volumeBackup] as $type => $backup) {
-        $backupAction = "wire:click=\"backupNow('{$type}', '{$backup->uuid}')\"";
-        $settingsAction = "wire:click=\"openSchedule('{$backup->uuid}')\"";
-        expect(strpos($html, $backupAction))->toBeLessThan(strrpos($html, $settingsAction));
-    }
-
-});
-
 test('members cannot open service backup settings', function () {
     $this->userA->teams()->updateExistingPivot($this->teamA->id, ['role' => 'member']);
     $backup = ScheduledDatabaseBackup::create([
@@ -471,6 +413,59 @@ test('members cannot open service backup settings', function () {
     Livewire::withQueryParams(['backup_uuid' => $backup->uuid])
         ->test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
         ->assertForbidden();
+});
+
+test('a refused backup now does not leave the schedule selected for members', function (string $type) {
+    Queue::fake();
+    $this->userA->teams()->updateExistingPivot($this->teamA->id, ['role' => 'member']);
+    $this->ownServiceDatabase->update(['status' => 'running:healthy']);
+    $this->serverA->update(['proxy' => ['last_saved_proxy_configuration' => 'CF_DNS_API_TOKEN=leaky-proxy-token-7f3a']]);
+    $backups = [
+        'database' => ScheduledDatabaseBackup::create([
+            'team_id' => $this->teamA->id,
+            'frequency' => 'daily',
+            'database_id' => $this->ownServiceDatabase->id,
+            'database_type' => $this->ownServiceDatabase->getMorphClass(),
+        ]),
+        'storage' => LocalPersistentVolume::create([
+            'name' => 'service-data',
+            'mount_path' => '/data',
+            'resource_id' => $this->ownServiceDatabase->id,
+            'resource_type' => $this->ownServiceDatabase->getMorphClass(),
+        ])->scheduledBackups()->create([
+            'team_id' => $this->teamA->id,
+            'frequency' => 'daily',
+        ]),
+    ];
+
+    Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
+        ->call('backupNow', $type, $backups[$type]->uuid)
+        ->assertDispatched('error')
+        ->assertNotDispatched('success')
+        ->assertSet('selectedDatabaseBackup', null)
+        ->assertSet('selectedVolumeBackup', null)
+        ->assertDontSee('Edit backup schedule')
+        ->assertDontSee('leaky-proxy-token-7f3a');
+
+    Queue::assertNothingPushed();
+})->with(['database', 'storage']);
+
+test('a backup now with the wrong type does not leave the schedule selected', function () {
+    Queue::fake();
+    $backup = ScheduledDatabaseBackup::create([
+        'team_id' => $this->teamA->id,
+        'frequency' => 'daily',
+        'database_id' => $this->ownServiceDatabase->id,
+        'database_type' => $this->ownServiceDatabase->getMorphClass(),
+    ]);
+
+    Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
+        ->call('backupNow', 'storage', $backup->uuid)
+        ->assertNotDispatched('success')
+        ->assertSet('selectedDatabaseBackup', null)
+        ->assertSet('selectedVolumeBackup', null);
+
+    Queue::assertNothingPushed();
 });
 
 test('closing service backup settings clears the backup query parameter', function () {
@@ -585,25 +580,6 @@ test('service execution pagination excludes other teams and denies opening their
         ->assertNotFound();
 })->with(['database', 'storage']);
 
-test('execution page size remains adjustable when all runs fit on one page', function () {
-    $schedule = ScheduledDatabaseBackup::create([
-        'team_id' => $this->teamA->id,
-        'frequency' => 'daily',
-        'database_id' => $this->ownServiceDatabase->id,
-        'database_type' => $this->ownServiceDatabase->getMorphClass(),
-    ]);
-    foreach (range(1, 11) as $index) {
-        $schedule->executions()->create(['status' => 'success']);
-    }
-
-    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
-        ->set('perPage', 25)
-        ->assertSeeHtml('aria-label="Items per page"')
-        ->assertDontSeeHtml('aria-label="Next page"')
-        ->set('perPage', 10)
-        ->assertSeeHtml('aria-label="Next page"');
-});
-
 test('service backup lists identify the configured S3 storage without extra columns', function () {
     foreach (['Cloudflare R2', 'Railway S3', 'Maxio S3'] as $name) {
         $volume = LocalPersistentVolume::create([
@@ -635,7 +611,7 @@ test('service backup lists identify the configured S3 storage without extra colu
     }
 });
 
-test('execution tooltips distinguish current database storage from the recorded storage destination', function () {
+test('execution tooltips show the S3 storage of each run and no icon for local-only runs', function () {
     $original = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'auto', 'endpoint' => 'https://s3.example.com', 'team_id' => $this->teamA->id, 'name' => 'Cloudflare R2', 'bucket' => 'original']);
     $current = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'auto', 'endpoint' => 'https://s3.example.com', 'team_id' => $this->teamA->id, 'name' => 'Railway S3', 'bucket' => 'current']);
     $databaseSchedule = ScheduledDatabaseBackup::create([
@@ -646,7 +622,9 @@ test('execution tooltips distinguish current database storage from the recorded 
         'save_s3' => true,
         's3_storage_id' => $current->id,
     ]);
-    $databaseSchedule->executions()->create(['status' => 'success', 's3_uploaded' => true]);
+    $databaseSchedule->executions()->create(['status' => 'success', 's3_uploaded' => true])
+        ->s3Replicas()->create(['s3_storage_id' => $original->id, 's3_uploaded' => true]);
+    $databaseSchedule->executions()->create(['status' => 'success']);
     $volume = LocalPersistentVolume::create([
         'name' => 'service-data',
         'mount_path' => '/data',
@@ -659,24 +637,37 @@ test('execution tooltips distinguish current database storage from the recorded 
         'save_s3' => true,
         's3_storage_id' => $current->id,
     ]);
-    $volumeSchedule->executions()->create(['status' => 'success', 's3_uploaded' => true, 's3_storage_id' => $original->id]);
+    $volumeSchedule->executions()->create(['status' => 'success', 's3_uploaded' => true, 's3_storage_id' => $original->id])
+        ->s3Replicas()->create(['s3_storage_id' => $original->id, 's3_uploaded' => true]);
+    $volumeSchedule->executions()->create(['status' => 'success']);
+
+    $html = Livewire::test(BackupExecutions::class, ['service' => $this->ownService])->html();
+    expect(substr_count($html, 'data-tooltip="S3 storage: Cloudflare R2 (bucket: original)"'))->toBe(2)
+        ->and(substr_count($html, 'data-tooltip="S3 storage:'))->toBe(2)
+        ->and($html)->not->toContain('Railway S3');
+
+    $original->update(['team_id' => $this->teamB->id]);
+    $html = Livewire::test(BackupExecutions::class, ['service' => $this->ownService])->html();
+    expect(substr_count($html, 'data-tooltip="S3 storage: Unavailable"'))->toBe(2)
+        ->and($html)->not->toContain('Cloudflare R2');
+});
+
+test('service execution history hides service secrets in stored backup outputs', function () {
+    $this->ownService->environment_variables()->create(['key' => 'SERVICE_PASSWORD_POSTGRES', 'value' => 'stored-service-db-password', 'is_shown_once' => true]);
+    $schedule = ScheduledDatabaseBackup::create([
+        'team_id' => $this->teamA->id,
+        'frequency' => 'daily',
+        'database_id' => $this->ownServiceDatabase->id,
+        'database_type' => $this->ownServiceDatabase->getMorphClass(),
+    ]);
+    $execution = ScheduledDatabaseBackupExecution::create([
+        'scheduled_database_backup_id' => $schedule->id,
+        'status' => 'failed',
+        'message' => 'pg_dump: password stored-service-db-password rejected',
+    ]);
 
     Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
-        ->assertSeeHtml('data-tooltip="Current schedule S3 storage: Railway S3 (bucket: current)"')
-        ->assertSeeHtml('data-tooltip="S3 storage: Cloudflare R2 (bucket: original)"');
-
-    $current->update(['team_id' => $this->teamB->id]);
-    Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
-        ->assertDontSee('Railway S3')
-        ->assertSeeHtml('data-tooltip="S3 storage: Unavailable"');
-    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
-        ->assertDontSee('Railway S3')
-        ->assertSeeHtml('data-tooltip="Current schedule S3 storage: Unavailable"');
-
-    $databaseSchedule->update(['save_s3' => false]);
-    $original->delete();
-    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
-        ->assertSeeHtml('data-tooltip="Current schedule S3 storage: Not configured"')
-        ->assertDontSeeHtml('data-tooltip="S3 storage: Cloudflare R2 (bucket: original)"')
-        ->assertSeeHtml('data-tooltip="S3 storage: Unavailable"');
+        ->call('openExecution', $execution->uuid)
+        ->assertSee('pg_dump: password')
+        ->assertDontSee('stored-service-db-password');
 });

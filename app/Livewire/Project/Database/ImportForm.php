@@ -450,7 +450,7 @@ class ImportForm extends Component
 
     private function stagedUploadPath(): string
     {
-        return "upload/{$this->resource->uuid}/restore";
+        return "upload/{$this->resourceTeamId()}/{$this->resource->uuid}/restore";
     }
 
     /**
@@ -542,8 +542,17 @@ class ImportForm extends Component
 
     public function loadAvailableS3Storages()
     {
+        // Updates skip mount(): the database can be deleted, or the access to it revoked, while the form is open.
+        $teamId = $this->resourceTeamId();
+        if ($teamId === null) {
+            $this->availableS3Storages = [];
+
+            return;
+        }
+        $this->authorize('view', $this->resource);
+
         try {
-            $this->availableS3Storages = S3Storage::ownedByCurrentTeamAPI((int) $this->resourceTeamId(), ['id', 'name', 'description'])
+            $this->availableS3Storages = S3Storage::ownedByCurrentTeamAPI($teamId, ['id', 'name', 'description'])
                 ->where('is_usable', true)
                 ->get()
                 ->map(fn ($s) => ['id' => $s->id, 'name' => $s->name, 'description' => $s->description])
@@ -575,13 +584,13 @@ class ImportForm extends Component
         $this->authorize('update', $this->resource);
 
         if (! $this->s3StorageId) {
-            $this->dispatch('error', 'Please select an S3 storage.');
+            $this->dispatch('error', 'Please select a storage.');
 
             return;
         }
 
         if (blank($this->s3Path)) {
-            $this->dispatch('error', 'Please provide an S3 path.');
+            $this->dispatch('error', 'Please provide a file path.');
 
             return;
         }
@@ -591,7 +600,7 @@ class ImportForm extends Component
 
         // Validate the S3 path early to prevent command injection in subsequent operations
         if (! $this->validateS3Path($cleanPath)) {
-            $this->dispatch('error', 'Invalid S3 path. Path must contain only safe characters (alphanumerics, dots, dashes, underscores, slashes).');
+            $this->dispatch('error', 'Invalid file path. Path must contain only safe characters (alphanumerics, dots, dashes, underscores, slashes).');
 
             return;
         }
@@ -606,30 +615,19 @@ class ImportForm extends Component
             $s3Storage = S3Storage::ownedByCurrentTeamAPI((int) $this->resourceTeamId())->findOrFail($this->s3StorageId);
 
             // Validate bucket name early
-            if (! $this->validateBucketName($s3Storage->bucket)) {
+            if ($s3Storage->isS3() && ! $this->validateBucketName($s3Storage->bucket)) {
                 $this->dispatch('error', 'Invalid S3 bucket name. Bucket name must contain only letters, numbers, dots, and dashes, and must follow S3 bucket naming rules.');
 
                 return;
             }
 
-            // Test connection
+            // Before testConnection(), which saves the host key of an SFTP storage in memory only.
+            $disk = $s3Storage->filesystem();
             $s3Storage->testConnection();
-
-            // Build S3 disk configuration
-            $disk = Storage::build([
-                'driver' => 's3',
-                'region' => $s3Storage->region,
-                'key' => $s3Storage->key,
-                'secret' => $s3Storage->secret,
-                'bucket' => $s3Storage->bucket,
-                'endpoint' => $s3Storage->endpoint,
-                'use_path_style_endpoint' => $s3Storage->usesPathStyleEndpoint(),
-                'http' => $s3Storage->httpClientOptions(),
-            ]);
 
             // Check if file exists
             if (! $disk->exists($cleanPath)) {
-                $this->dispatch('error', 'File not found in S3. Please check the path.');
+                $this->dispatch('error', 'File not found in the storage. Please check the path.');
 
                 return;
             }
@@ -638,7 +636,7 @@ class ImportForm extends Component
             $this->s3FileSize = $disk->size($cleanPath);
             $this->selectSqliteDatabaseFor($cleanPath);
 
-            $this->dispatch('success', 'File found in S3. Size: '.formatBytes($this->s3FileSize));
+            $this->dispatch('success', 'File found in the storage. Size: '.formatBytes($this->s3FileSize));
         } catch (\Throwable $e) {
             $this->s3FileSize = null;
 
@@ -661,7 +659,7 @@ class ImportForm extends Component
         }
 
         if (! $this->s3StorageId || blank($this->s3Path)) {
-            $this->dispatch('error', 'Please select S3 storage and provide a path first.');
+            $this->dispatch('error', 'Please select a storage and provide a path first.');
 
             return true;
         }
@@ -694,7 +692,7 @@ class ImportForm extends Component
                 'replace_existing' => $this->replaceExisting,
                 'storage_id' => $this->s3StorageId,
             ]);
-            $this->dispatch('info', 'Restoring database from S3. Progress will be shown in the activity monitor...');
+            $this->dispatch('info', 'Restoring database from the storage. Progress will be shown in the activity monitor...');
         } catch (DatabaseImportException $e) {
             $this->importRunning = false;
             $this->dispatch('error', $e->getMessage());

@@ -4,13 +4,14 @@
 ARG PHP_BASE_IMAGE=ghcr.io/yeusepe/coolify:php-security-20261024@sha256:664b848340ad939fcceb54537db6653a4e2a4772b5eff0d516ee490b83fb7830
 ARG TERMINAL_NODE_IMAGE=node:24.22.1-alpine3.23@sha256:0468540aa58203ff9e40c2aab3907c52644ab818af6176b1c70a026137dc92a2
 # https://github.com/cloudflare/cloudflared/releases
-ARG CLOUDFLARED_VERSION=2026.10.3
+ARG CLOUDFLARED_VERSION=2026.12.1
 # https://www.postgresql.org/support/versioning/
 # Note: We are using version 18 of the postgres client (while still using postgres 15 for the postgres server) as version 15 has been removed from Alpine 3.23+ https://pkgs.alpinelinux.org/packages?name=postgresql*-client&branch=v3.23&repo=&arch=x86_64&origin=&flagged=&maintainer=
 ARG POSTGRES_VERSION=18
 # https://nginx.org/en/linux_packages.html
-ARG NGINX_VERSION=1.31.8-r1
-# uv 0.3.0 source, pinned to avoid intermittent PECL download failures.
+ARG NGINX_VERSION=1.31.11-r1
+# Node and uv stay at the fork pins: node 24.24.0 has no alpine3.23 image, and uv 0.3.0 is
+# built from a pinned source commit to avoid intermittent PECL download failures.
 ARG NODE_VERSION=24.22.1
 ARG PHP_UV_VERSION=0.3.0
 ARG PHP_UV_SOURCE=amphp/ext-uv@1d18f5d1d12e77c24b6b0b9d69194b1051efae66
@@ -33,6 +34,8 @@ FROM ${PHP_BASE_IMAGE} AS base
 USER root
 
 # Install patched Nginx from the official nginx.org Alpine repository
+# nginx.org no longer serves this key for download; it still signs the Alpine packages.
+COPY docker/nginx/nginx_signing.rsa.pub /etc/apk/keys/nginx_signing.rsa.pub
 ARG NGINX_VERSION
 RUN set -eux; \
     apk add --no-cache ca-certificates curl; \
@@ -40,7 +43,6 @@ RUN set -eux; \
     NGINX_REPOSITORY="https://nginx.org/packages/mainline/alpine/v${NGINX_ALPINE_VERSION}/main"; \
     sed -i 's|http://nginx.org/packages|https://nginx.org/packages|g' /etc/apk/repositories; \
     grep -qxF "@nginx ${NGINX_REPOSITORY}" /etc/apk/repositories || echo "@nginx ${NGINX_REPOSITORY}" >> /etc/apk/repositories; \
-    curl -fsSL https://nginx.org/keys/nginx_signing.rsa.pub -o /etc/apk/keys/nginx_signing.rsa.pub; \
     apk add --no-cache --upgrade "nginx@nginx=${NGINX_VERSION}"; \
     rm -f /etc/nginx/nginx.conf /etc/nginx/conf.d/default.conf; \
     nginx -v
@@ -74,12 +76,7 @@ COPY . .
 RUN npm run build
 
 # =================================================================
-# Stage 3: Get MinIO client
-# =================================================================
-FROM quay.io/minio/aistor/mc:RELEASE.2026-09-06T02-44-40Z AS minio-client
-
-# =================================================================
-# Stage 4: Terminal dependencies (match the production Node.js ABI and libc)
+# Stage 3: Terminal dependencies (match the production Node.js ABI and libc)
 # =================================================================
 FROM ${TERMINAL_NODE_IMAGE} AS terminal-node
 
@@ -123,13 +120,14 @@ WORKDIR /var/www/html
 USER root
 
 # Install patched Nginx from the official nginx.org Alpine repository
+# nginx.org no longer serves this key for download; it still signs the Alpine packages.
+COPY docker/nginx/nginx_signing.rsa.pub /etc/apk/keys/nginx_signing.rsa.pub
 RUN set -eux; \
     apk add --no-cache ca-certificates curl; \
     NGINX_ALPINE_VERSION="$(egrep -o '^[0-9]+\.[0-9]+' /etc/alpine-release)"; \
     NGINX_REPOSITORY="https://nginx.org/packages/mainline/alpine/v${NGINX_ALPINE_VERSION}/main"; \
     sed -i 's|http://nginx.org/packages|https://nginx.org/packages|g' /etc/apk/repositories; \
     grep -qxF "@nginx ${NGINX_REPOSITORY}" /etc/apk/repositories || echo "@nginx ${NGINX_REPOSITORY}" >> /etc/apk/repositories; \
-    curl -fsSL https://nginx.org/keys/nginx_signing.rsa.pub -o /etc/apk/keys/nginx_signing.rsa.pub; \
     apk add --no-cache --upgrade "nginx@nginx=${NGINX_VERSION}"; \
     rm -f /etc/nginx/nginx.conf /etc/nginx/conf.d/default.conf; \
     nginx -v
@@ -170,7 +168,7 @@ RUN install-php-extensions "${PHP_UV_SOURCE}"
 # Configure shell aliases
 RUN echo "alias ll='ls -al'" >> /etc/profile && \
     echo "alias a='php artisan'" >> /etc/profile && \
-    echo "alias logs='tail -f storage/logs/laravel.log'" >> /etc/profile
+    echo "alias logs='tail -F storage/logs/laravel-\$(date -u +%F).log'" >> /etc/profile
 
 # Install Cloudflared based on architecture
 RUN mkdir -p /usr/local/bin && \
@@ -184,12 +182,14 @@ RUN mkdir -p /usr/local/bin && \
 # Configure PHP
 COPY docker/production/etc/php/conf.d/zzz-custom-php.ini /usr/local/etc/php/conf.d/zzz-custom-php.ini
 RUN php -r 'if (ini_get("session.upload_progress.enabled") !== "0") exit(1);'
+COPY docker/production/etc/php-fpm.d/zzzz-coolify-listen.conf /usr/local/etc/php-fpm.d/zzzz-coolify-listen.conf
 ENV PHP_OPCACHE_ENABLE=1
 # v5 defaults this to 0. Keep 1: app:init rebuilds the Laravel caches while php-fpm already runs.
 ENV PHP_OPCACHE_VALIDATE_TIMESTAMPS=1
 # v5 defaults to 256 MB with 32 MB interned strings. Every PHP CLI process has its own cache, so keep it small.
 ENV PHP_OPCACHE_MEMORY_CONSUMPTION=128
 ENV PHP_OPCACHE_INTERNED_STRINGS_BUFFER=16
+RUN install -d -m 700 -o www-data -g www-data /var/www/opcache
 
 # Configure entrypoint
 COPY --chmod=755 docker/production/entrypoint.d/ /etc/entrypoint.d
@@ -213,6 +213,7 @@ COPY --chown=www-data:www-data resources/views ./resources/views
 COPY --chown=www-data:www-data resources/scripts ./resources/scripts
 RUN test -s resources/scripts/cve-inventory.py
 RUN test -s resources/scripts/source-scan.py
+COPY --chown=www-data:www-data resources/image-scan ./resources/image-scan
 COPY --chown=www-data:www-data artisan artisan
 COPY --chown=www-data:www-data openapi.yaml ./openapi.yaml
 COPY --chown=www-data:www-data changelogs/ ./changelogs/
@@ -223,18 +224,27 @@ RUN composer dump-autoload
 # Install terminal WebSocket server dependencies
 COPY --from=terminal-dependencies --chown=www-data:www-data /terminal /terminal
 
+# Configure the Nginx site of the base image
+ENV NGINX_CLIENT_MAX_BODY_SIZE=2048M
+ENV NGINX_FASTCGI_BUFFERS="16 16k"
+ENV NGINX_FASTCGI_BUFFER_SIZE=32k
+ENV TRUSTED_PROXY=off
+
 # Configure Nginx and S6 overlay
 COPY docker/production/etc/nginx/conf.d/custom.conf /etc/nginx/conf.d/custom.conf
-COPY docker/production/etc/nginx/site-opts.d/http.conf /etc/nginx/site-opts.d/http.conf
+COPY docker/production/etc/nginx/server-opts.d/coolify.conf /etc/nginx/server-opts.d/coolify.conf
+# Drop HSTS, which would force HTTPS on every subdomain of the dashboard domain, and the
+# year-long caching of static files, which keeps files without a hash in their name stale after an upgrade
+# The hardened v4-based PHP image ignores TRUSTED_PROXY and always ships remoteip.conf, which trusts
+# CF-Connecting-IP from the Docker networks. Remove it so nginx keeps the real peer address (client_ip()).
+RUN sed -i '/Strict-Transport-Security/d' /etc/nginx/server-opts.d/security.conf && \
+    rm /etc/nginx/server-opts.d/performance.conf && \
+    rm -f /etc/nginx/server-opts.d/remoteip.conf
 COPY --chmod=755 docker/production/etc/s6-overlay/ /etc/s6-overlay/
 
 RUN mkdir -p /etc/nginx/conf.d && \
     chown -R www-data:www-data /etc/nginx && \
     chmod -R 755 /etc/nginx
-
-# Install MinIO client
-COPY --from=minio-client /usr/bin/mc /usr/bin/mc
-RUN chmod +x /usr/bin/mc
 
 ARG PHP_BASE_IMAGE
 ARG NODE_VERSION

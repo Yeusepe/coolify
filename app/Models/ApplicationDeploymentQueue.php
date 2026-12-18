@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Casts\EncryptedArrayCast;
 use App\Enums\ApplicationDeploymentStatus;
+use App\Jobs\SyncGithubDeploymentJob;
 use App\Services\Access\AccessResolver;
 use App\Services\Security\SensitiveDataRedactor;
 use Illuminate\Database\Eloquent\Builder;
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\Log;
 use OpenApi\Attributes as OA;
 
 #[OA\Schema(
-    description: 'Project model',
+    description: 'Application deployment model',
     type: 'object',
     properties: [
         'id' => ['type' => 'integer'],
@@ -105,6 +106,31 @@ class ApplicationDeploymentQueue extends Model
             ]);
         });
 
+        // A worker that kills the job at the timeout skips the finally block of handle(), which records the end time.
+        static::saving(function (ApplicationDeploymentQueue $deployment): void {
+            if ($deployment->isDirty('status')
+                && $deployment->finished_at === null
+                && ApplicationDeploymentStatus::tryFrom((string) $deployment->status)?->isFinal()) {
+                $deployment->finished_at = now();
+            }
+        });
+
+        static::updated(function (ApplicationDeploymentQueue $deployment): void {
+            if (! $deployment->wasChanged('status')) {
+                return;
+            }
+
+            // A failed GitHub sync must not stop the status transition or the deployment queue.
+            try {
+                SyncGithubDeploymentJob::dispatchFor($deployment);
+            } catch (\Throwable $e) {
+                Log::warning('Failed to queue the GitHub deployment sync.', [
+                    'deployment_uuid' => $deployment->deployment_uuid,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        });
+
         static::updated(function (ApplicationDeploymentQueue $deployment): void {
             if (! auth()->check()
                 || ! $deployment->wasChanged('status')
@@ -155,6 +181,8 @@ class ApplicationDeploymentQueue extends Model
         'horizon_job_id',
         'horizon_job_worker',
         'finished_at',
+        'scan_gate_result',
+        'scan_gate_bypassed_by',
         'deploy_started_at',
     ];
 
@@ -173,8 +201,16 @@ class ApplicationDeploymentQueue extends Model
     ];
 
     protected $casts = [
+        'force_rebuild' => 'boolean',
+        'is_api' => 'boolean',
+        'is_mcp' => 'boolean',
+        'is_webhook' => 'boolean',
+        'only_this_server' => 'boolean',
+        'restart_only' => 'boolean',
+        'rollback' => 'boolean',
         'pull_request_id' => 'integer',
         'finished_at' => 'datetime',
+        'scan_gate_result' => 'array',
         'deploy_started_at' => 'datetime',
         'configuration_snapshot' => EncryptedArrayCast::class,
         'configuration_diff' => EncryptedArrayCast::class,
@@ -250,6 +286,22 @@ class ApplicationDeploymentQueue extends Model
         };
     }
 
+    /**
+     * The image scan gate stopped this deployment. The status stays failed, the UI shows "Blocked".
+     */
+    public function isImageScanBlocked(): bool
+    {
+        return (bool) data_get($this->scan_gate_result, 'blocked', false);
+    }
+
+    /**
+     * The image scan could not run and the deployment went on without it.
+     */
+    public function isImageScanSkipped(): bool
+    {
+        return ! $this->isImageScanBlocked() && filled(data_get($this->scan_gate_result, 'error'));
+    }
+
     public function commitMessage()
     {
         if (empty($this->commit_message) || is_null($this->commit_message)) {
@@ -300,12 +352,17 @@ class ApplicationDeploymentQueue extends Model
         return app(SensitiveDataRedactor::class)->containsKnownSecret($text, $unlockedValues);
     }
 
+    /**
+     * @param  bool  $sensitive  The entry holds output of the application (container logs), which only users who can
+     *                           change the application may read (see decode_remote_command_output()).
+     */
     public function addLogEntry(
         string $message,
         string $type = 'stdout',
         bool $hidden = false,
         ?string $command = null,
         int $batch = 1,
+        bool $sensitive = false,
     ): void {
         if ($type === 'error') {
             $type = 'stderr';
@@ -322,6 +379,9 @@ class ApplicationDeploymentQueue extends Model
             'hidden' => $hidden,
             'batch' => $batch,
         ];
+        if ($sensitive) {
+            $newLogEntry['sensitive'] = true;
+        }
 
         $addHiddenEnvValuesHint = ! $this->hiddenEnvValuesHintAdded && $this->hidesUnlockedEnvValues($message.' '.$command);
 
