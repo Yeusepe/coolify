@@ -505,6 +505,67 @@ it('alerts once when an announced match becomes known exploited', function () {
     expect($service->report($server)['exploited_keys'])->toBe(['CVE-2026-12345|npm|example']);
 });
 
+it('alerts once when a public exploit appears later for a match in the daily summary', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    cveNotificationApplication($server, 'Public API', 'https://api.example.com');
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::sequence()
+        ->push(['id' => 'CVE-2026-12345', 'ssvc' => ['exploitation' => 'none']])
+        ->push(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]], 'exposure' => 'Default setups'])
+        ->whenEmpty(Http::response(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]]))]);
+    $this->freezeTime();
+    $service = cveNotificationService(...array_fill(0, 4, [cveNotificationFinding()]));
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Http::assertSentCount(1);
+
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => ! $notification->digest && $notification->findings === [['id' => 'CVE-2026-12345']]);
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    expect($service->report($server)['digest_pending'])->toBe([])
+        ->and($service->report($server)['urgent_keys'])->toBe(['CVE-2026-12345|npm|example']);
+    Http::assertSentCount(2);
+});
+
+it('does not check announced findings again after the first run with stable keys', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    $this->freezeTime();
+    $service = cveNotificationService([cveNotificationFinding()], [cveNotificationFinding()]);
+    $service->saveReport($server, ['checked_at' => '2026-12-16T00:00:00Z', 'findings' => [cveNotificationFinding()], 'notified' => [str_repeat('a', 64)]]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Http::assertNothingSent();
+    expect($service->report($server)['urgent_keys'])->toBe(['CVE-2026-12345|npm|example']);
+});
+
+it('classifies a Compose application published through its service domains as internet-facing', function () {
+    $server = cveMonitoringServer();
+    $public = cveNotificationApplication($server, 'Compose site', null);
+    $public->forceFill(['build_pack' => 'dockercompose', 'fqdn' => null, 'ports_mappings' => null, 'docker_compose_domains' => json_encode(['web' => ['domain' => 'https://site.example.com']])])->save();
+    $internal = cveNotificationApplication($server, 'Compose worker', null);
+    $internal->forceFill(['build_pack' => 'dockercompose', 'fqdn' => null, 'ports_mappings' => null, 'docker_compose_domains' => json_encode(['worker' => ['domain' => '']])])->save();
+
+    expect(app(CveNowService::class)->resourceExposure($server))->toMatchArray(['Compose site' => true, 'Compose worker' => false]);
+});
+
 it('classifies resources as internet-facing from their Coolify domains and public ports', function () {
     $server = cveMonitoringServer();
     $public = cveNotificationApplication($server, 'Public API', 'https://api.example.com');

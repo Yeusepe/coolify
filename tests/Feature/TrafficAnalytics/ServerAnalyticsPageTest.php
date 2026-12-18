@@ -63,7 +63,7 @@ it('removes stale analytics content when traffic analytics is disabled', functio
     $server->settings->is_traffic_analytics_enabled = true;
     $server->settings->save();
 
-    $component = Livewire::test(Analytics::class, ['scopedServerUuid' => $server->uuid]);
+    $component = Livewire::withoutLazyLoading()->test(Analytics::class, ['scopedServerUuid' => $server->uuid]);
 
     $server->settings->is_traffic_analytics_enabled = false;
     $server->settings->save();

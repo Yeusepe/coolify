@@ -491,7 +491,8 @@ class CveNowService
         };
         foreach ($server->applications()->loadMissing('environment.project') as $application) {
             if ($application->environment?->project?->team_id === $server->team_id) {
-                $mark($application->name, filled($application->fqdn) || filled($application->ports_mappings));
+                // A Compose application is published through the domains of its services.
+                $mark($application->name, filled($application->fqdn) || filled($application->ports_mappings) || $application->maintenanceDomains()->isNotEmpty());
             }
         }
         foreach ($server->services()->with(['applications', 'databases'])->whereHas('environment.project', fn ($q) => $q->whereTeamId($server->team_id))->get() as $service) {
