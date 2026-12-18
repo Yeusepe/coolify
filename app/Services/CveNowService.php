@@ -13,6 +13,10 @@ use RuntimeException;
 
 class CveNowService
 {
+    private const IMAGE_REVIEW_STATUSES = ['Verified image backport', 'Vendor backport verified'];
+
+    private const RELEASE_REVIEW_STATUSES = ['Not affected', 'Withdrawn advisory'];
+
     public function collect(Server $server): array
     {
         $command = $this->inventoryCommand();
@@ -158,6 +162,7 @@ class CveNowService
         }
 
         $technologyNames = ['php' => ['php'], 'node' => ['node', 'node.js', 'nodejs'], 'docker' => ['docker', 'docker engine', 'docker_engine', 'docker-ce', 'moby'], 'postgresql' => ['postgresql', 'postgres'], 'redis' => ['redis', 'redis server'], 'nginx' => ['nginx'], 'openssl' => ['openssl']];
+        $entries = [];
         foreach ($technologyNames as $technology => $products) {
             $runtimes = array_values(array_filter($inventory['runtimes'] ?? [], fn ($r) => $r['name'] === $technology));
             if (! $runtimes) {
@@ -179,6 +184,7 @@ class CveNowService
             }
             foreach (array_keys($ids) as $id) {
                 $entry = $this->request('/api/v1/entries/'.$id);
+                $entries[$id] = $entry;
                 foreach ($entry['affected'] ?? [] as $affected) {
                     if (! in_array(strtolower($affected['product'] ?? $affected['package'] ?? ''), $products, true)) {
                         continue;
@@ -210,6 +216,7 @@ class CveNowService
         } catch (\Throwable) {
             $inventory['warnings'][] = 'Enclave threat intelligence is unavailable. CVE.now results are retained; exploitation signals may be incomplete.';
         }
+        $findings = $this->withoutFixedRuntimeReleases($findings, $entries, $technologyNames);
         $zeroWire = ['briefings' => [], 'checked_at' => null];
         try {
             $zeroWire = app(ZeroWireService::class)->briefings($inventory, $findings);
@@ -371,7 +378,212 @@ class CveNowService
         }
     }
 
-    public function findingFingerprint(array $finding, array $report): ?string
+    private function withoutFixedRuntimeReleases(array $findings, array $entries, array $technologyNames): array
+    {
+        foreach ($findings as $key => $finding) {
+            if ($finding['ecosystem'] !== 'runtime' || ! isset($technologyNames[$finding['package']])) {
+                continue;
+            }
+            try {
+                $entries[$finding['id']] ??= $this->advisoryDetail($finding['id']);
+            } catch (\Throwable) {
+                continue;
+            }
+            if ($this->pastFixedRelease($finding['version'], $entries[$finding['id']], $technologyNames[$finding['package']])) {
+                unset($findings[$key]);
+            }
+        }
+
+        return $findings;
+    }
+
+    /**
+     * Whether the installed release is at or past a vendor fix on its own release branch.
+     * A branch is the shortest version prefix that tells the listed fixes apart, and never shorter than the major version.
+     */
+    public function pastFixedRelease(string $version, array $entry, array $products): bool
+    {
+        if (! preg_match('/^v?\d+(?:\.\d+){1,3}$/', $version)) {
+            return false;
+        }
+        $version = ltrim($version, 'v');
+        $fixed = [];
+        foreach (is_array($entry['fixedInByProduct'] ?? null) ? $entry['fixedInByProduct'] : [] as $group) {
+            if (is_array($group) && is_string($group['product'] ?? null) && in_array(strtolower($group['product']), $products, true) && is_array($group['versions'] ?? null)) {
+                array_push($fixed, ...array_values($group['versions']));
+            }
+        }
+        foreach (is_array($entry['affected'] ?? null) ? $entry['affected'] : [] as $affected) {
+            $product = is_array($affected) ? ($affected['product'] ?? $affected['package'] ?? null) : null;
+            if (is_string($product) && in_array(strtolower($product), $products, true) && is_array($affected['ranges'] ?? null)) {
+                foreach ($affected['ranges'] as $range) {
+                    $fixed[] = is_array($range) ? ($range['fixed'] ?? null) : null;
+                }
+            }
+        }
+        $fixed = array_values(array_unique(array_map(fn ($release) => ltrim($release, 'v'), array_filter($fixed, fn ($release) => is_string($release) && preg_match('/^v?\d+(?:\.\d+){1,3}$/', $release)))));
+        $installed = array_map('intval', explode('.', $version));
+        foreach ($fixed as $release) {
+            $parts = array_map('intval', explode('.', $release));
+            $branchLength = count($parts) - 1;
+            if (count($fixed) > 1) {
+                $shared = 0;
+                foreach ($fixed as $other) {
+                    if ($other === $release) {
+                        continue;
+                    }
+                    $otherParts = array_map('intval', explode('.', $other));
+                    $length = 0;
+                    while ($length < min(count($parts), count($otherParts)) && $parts[$length] === $otherParts[$length]) {
+                        $length++;
+                    }
+                    $shared = max($shared, $length);
+                }
+                $branchLength = min($branchLength, $shared + 1);
+            }
+            $branchLength = max(1, $branchLength);
+            if (array_slice($installed, 0, $branchLength) === array_slice($parts, 0, $branchLength) && version_compare($version, $release, '>=')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The full CVE.now entry, including exploitation, SSVC and exposure data that the batch endpoint omits.
+     * An advisory that CVE.now does not know yet returns an empty entry.
+     */
+    public function advisoryDetail(string $id): array
+    {
+        if (! preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{2,100}$/', $id)) {
+            throw new InvalidArgumentException('Invalid advisory identifier.');
+        }
+
+        return Cache::remember('cve-now:entry:'.$id, 86400, function () use ($id) {
+            try {
+                $entry = $this->request('/api/v1/entries/'.$id);
+            } catch (RequestException $exception) {
+                if ($exception->response->status() === 404) {
+                    return [];
+                }
+                throw $exception;
+            }
+            $identifiers = array_map('strtoupper', array_filter([$entry['id'] ?? $id, ...(is_array($entry['aliases'] ?? null) ? array_values($entry['aliases']) : [])], 'is_string'));
+            if (! in_array(strtoupper($id), $identifiers, true)) {
+                throw new RuntimeException('CVE.now returned an unrelated advisory.');
+            }
+
+            return $entry;
+        });
+    }
+
+    /**
+     * Resource names, as used in finding contexts, mapped to whether Coolify publishes them to the internet.
+     * Names that are missing here could not be classified.
+     */
+    public function resourceExposure(Server $server): array
+    {
+        $exposure = [];
+        $mark = function (string $name, bool $public) use (&$exposure): void {
+            $name = mb_substr($name, 0, 160);
+            $exposure[$name] = ($exposure[$name] ?? false) || $public;
+        };
+        foreach ($server->applications()->loadMissing('environment.project') as $application) {
+            if ($application->environment?->project?->team_id === $server->team_id) {
+                $mark($application->name, filled($application->fqdn) || filled($application->ports_mappings));
+            }
+        }
+        foreach ($server->services()->with(['applications', 'databases'])->whereHas('environment.project', fn ($q) => $q->whereTeamId($server->team_id))->get() as $service) {
+            $servicePublic = false;
+            foreach ($service->applications as $application) {
+                $mark($service->name.' / '.$application->name, filled($application->fqdn));
+                $servicePublic = $servicePublic || filled($application->fqdn);
+            }
+            foreach ($service->databases as $database) {
+                $mark($service->name.' / '.$database->name, (bool) $database->is_public);
+                $servicePublic = $servicePublic || $database->is_public;
+            }
+            $mark($service->name, $servicePublic);
+        }
+        foreach ($server->databases() as $database) {
+            $database->loadMissing('environment.project');
+            if ($database->environment?->project?->team_id === $server->team_id) {
+                $mark($database->name, (bool) $database->is_public);
+            }
+        }
+        foreach (['racconify / PostgreSQL', 'racconify / Redis', 'Server monitoring'] as $internal) {
+            $mark($internal, false);
+        }
+
+        return $exposure;
+    }
+
+    public function notificationKey(array $finding): string
+    {
+        return $finding['id'].'|'.$finding['ecosystem'].'|'.$finding['package'];
+    }
+
+    /**
+     * Decide how a new confirmed finding is announced: urgent sends a message now, digest waits for the daily summary and quiet stays on the dashboard.
+     */
+    public function notificationUrgency(array $finding, array $detail, array $exposure): string
+    {
+        if (($detail['status'] ?? null) === 'rejected') {
+            return 'quiet';
+        }
+        $exploitation = is_array($detail['exploitation'] ?? null) ? $detail['exploitation'] : [];
+        $ssvc = is_array($detail['ssvc'] ?? null) ? ($detail['ssvc']['exploitation'] ?? null) : null;
+        if ($finding['known_exploited'] || $this->hasSignal($exploitation['kev'] ?? null) || $ssvc === 'active' || ($detail['exposure'] ?? null) === 'Actively exploited') {
+            return 'urgent';
+        }
+        if (($detail['exposure'] ?? null) === 'Specific setups only') {
+            return 'quiet';
+        }
+        $exploitAvailable = $ssvc === 'poc' || collect(['epssReached', 'exploitDb', 'metasploit', 'nuclei', 'githubPoc'])->contains(fn ($signal) => $this->hasSignal($exploitation[$signal] ?? null));
+        $internetFacing = ! $finding['contexts'] || collect($finding['contexts'])->contains(fn ($context) => $exposure[$context] ?? true);
+        if ($exploitAvailable && $internetFacing) {
+            return 'urgent';
+        }
+
+        return $finding['score'] >= 7 ? 'digest' : 'quiet';
+    }
+
+    private function hasSignal(mixed $value): bool
+    {
+        if (! is_array($value)) {
+            return (bool) $value;
+        }
+
+        return collect($value)->contains(fn ($item) => is_array($item) ? $item !== [] : filled($item));
+    }
+
+    /**
+     * Image backport reviews stay bound to the exact container images. Not affected and withdrawn reviews
+     * depend only on the advisory and installed release. Neither form changes when CVE.now edits an advisory.
+     */
+    public function findingFingerprint(array $finding, array $report, ?string $status = null): ?string
+    {
+        $subject = ['review-v2', $finding['id'], $finding['ecosystem'], $finding['package'], $finding['version']];
+        if (in_array($status, self::RELEASE_REVIEW_STATUSES, true)) {
+            return hash('sha256', json_encode($subject, JSON_THROW_ON_ERROR));
+        }
+        $images = $this->contextImages($finding, $report);
+
+        return $images === null ? null : hash('sha256', json_encode([...$subject, $images], JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * The fingerprint stored by reviews before review-v2. It also covered the advisory edit time and fix list.
+     */
+    private function legacyFindingFingerprint(array $finding, array $report): ?string
+    {
+        $images = $this->contextImages($finding, $report);
+
+        return $images === null ? null : hash('sha256', json_encode([$finding['id'], $finding['ecosystem'], $finding['package'], $finding['version'], $finding['advisory_modified_at'] ?? null, $finding['fixed'] ?? [], $images], JSON_THROW_ON_ERROR));
+    }
+
+    private function contextImages(array $finding, array $report): ?array
     {
         $images = [];
         foreach ($finding['contexts'] ?? [] as $context) {
@@ -397,7 +609,28 @@ class CveNowService
         }
         ksort($images);
 
-        return hash('sha256', json_encode([$finding['id'], $finding['ecosystem'], $finding['package'], $finding['version'], $finding['advisory_modified_at'] ?? null, $finding['fixed'] ?? [], $images], JSON_THROW_ON_ERROR));
+        return $images;
+    }
+
+    private function reviewMatches(array $review, array $finding, array $fingerprints): bool
+    {
+        if (empty($review['reason']) || ! filter_var($review['source'] ?? '', FILTER_VALIDATE_URL) || parse_url($review['source'], PHP_URL_SCHEME) !== 'https') {
+            return false;
+        }
+        $status = $review['status'] ?? '';
+        $accepted = match (true) {
+            in_array($status, self::IMAGE_REVIEW_STATUSES, true) => [$fingerprints['image'], $fingerprints['legacy']],
+            in_array($status, self::RELEASE_REVIEW_STATUSES, true) => [$fingerprints['release'], $fingerprints['image'], $fingerprints['legacy']],
+            default => [],
+        };
+        if (is_string($review['fingerprint'] ?? null) && in_array($review['fingerprint'], array_filter($accepted), true)) {
+            return true;
+        }
+
+        // Earlier release reviews also recorded their subject. Match it so advisory edits no longer void them.
+        return in_array($status, self::RELEASE_REVIEW_STATUSES, true)
+            && ($review['id'] ?? null) === $finding['id'] && ($review['package'] ?? null) === $finding['package'] && ($review['version'] ?? null) === $finding['version']
+            && ($review['ecosystem'] ?? $finding['ecosystem']) === $finding['ecosystem'];
     }
 
     public function applyReviews(array $report, array $reviews): array
@@ -412,8 +645,8 @@ class CveNowService
                 continue;
             }
             $seen[$key] = true;
-            $fingerprint = $this->findingFingerprint($finding, $report);
-            $review = collect($reviews)->first(fn ($review) => $fingerprint !== null && ($review['fingerprint'] ?? null) === $fingerprint && in_array($review['status'] ?? '', ['Verified image backport', 'Vendor backport verified', 'Not affected', 'Withdrawn advisory'], true) && ! empty($review['reason']) && filter_var($review['source'] ?? '', FILTER_VALIDATE_URL) && parse_url($review['source'], PHP_URL_SCHEME) === 'https');
+            $fingerprints = ['image' => $this->findingFingerprint($finding, $report), 'release' => $this->findingFingerprint($finding, $report, 'Not affected'), 'legacy' => $this->legacyFindingFingerprint($finding, $report)];
+            $review = collect($reviews)->first(fn ($review) => is_array($review) && $this->reviewMatches($review, $finding, $fingerprints));
             if ($review) {
                 $reviewed[] = [...$finding, 'review' => $review];
             } else {
