@@ -2,11 +2,13 @@
 
 namespace App\Notifications\Server;
 
+use App\Actions\Server\ConfigureAutomaticSecurityUpdates;
 use App\Models\Server;
 use App\Notifications\CustomEmailNotification;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\Dto\PushoverMessage;
 use App\Notifications\Dto\SlackMessage;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Support\Collection;
 
@@ -18,6 +20,19 @@ class ServerPatchCheck extends CustomEmailNotification
     {
         $this->onQueue('high');
         $this->serverUrl = base_url().'/server/'.$this->server->uuid.'/security/patches';
+    }
+
+    public function mailResource(object $notifiable): ?Model
+    {
+        return $this->server;
+    }
+
+    /**
+     * The patch report is shown only to admins on the server security pages and in the API.
+     */
+    public function mailAbility(): string
+    {
+        return 'viewSecurity';
     }
 
     public function via(object $notifiable): array
@@ -44,12 +59,14 @@ class ServerPatchCheck extends CustomEmailNotification
         }
 
         $totalUpdates = $this->patchData['total_updates'] ?? 0;
+        $securityUpdates = $this->patchData['security_updates'] ?? null;
         $mail->subject("Coolify: [ACTION REQUIRED] Server security needs attention on {$this->server->name}");
         $mail->view('emails.server-patches', [
             'name' => $this->server->name,
             'total_updates' => $totalUpdates,
             'updates' => $this->patchData['updates'] ?? [],
-            'security_updates' => $this->patchData['security_updates'] ?? null,
+            'security_updates' => $securityUpdates,
+            'automatic_security_updates_time' => $this->automaticSecurityUpdatesTime(),
             'reboot_required' => $this->patchData['reboot_required'] ?? null,
             'host_security_summary' => $this->hostSecuritySummary(),
             'osId' => $this->patchData['osId'] ?? 'unknown',
@@ -91,7 +108,7 @@ class ServerPatchCheck extends CustomEmailNotification
         $description .= "**Summary:**\n";
         $description .= '• OS: '.ucfirst($osId)."\n";
         $description .= "• Package Manager: {$packageManager}\n";
-        $description .= "• Total Updates: {$totalUpdates}\n\n";
+        $description .= "• Total Updates: {$totalUpdates}\n".$this->updateBreakdown()."\n";
         $description .= $this->hostSecuritySummary();
 
         // Show first few packages
@@ -156,7 +173,7 @@ class ServerPatchCheck extends CustomEmailNotification
         $message .= "📊 Summary:\n";
         $message .= '• OS: '.ucfirst($osId)."\n";
         $message .= "• Package Manager: {$packageManager}\n";
-        $message .= "• Total Updates: {$totalUpdates}\n\n";
+        $message .= "• Total Updates: {$totalUpdates}\n".$this->updateBreakdown()."\n";
         $message .= $this->hostSecuritySummary();
 
         if (count($updates) > 0) {
@@ -230,7 +247,7 @@ class ServerPatchCheck extends CustomEmailNotification
         $message .= "Summary:\n";
         $message .= '• OS: '.ucfirst($osId)."\n";
         $message .= "• Package Manager: {$packageManager}\n";
-        $message .= "• Total Updates: {$totalUpdates}\n\n";
+        $message .= "• Total Updates: {$totalUpdates}\n".$this->updateBreakdown()."\n";
         $message .= $this->hostSecuritySummary();
 
         if (count($updates) > 0) {
@@ -295,7 +312,7 @@ class ServerPatchCheck extends CustomEmailNotification
         $description .= "*Summary:*\n";
         $description .= '• OS: '.ucfirst($osId)."\n";
         $description .= "• Package Manager: {$packageManager}\n";
-        $description .= "• Total Updates: {$totalUpdates}\n\n";
+        $description .= "• Total Updates: {$totalUpdates}\n".$this->updateBreakdown()."\n";
         $description .= $this->hostSecuritySummary();
 
         if (count($updates) > 0) {
@@ -366,6 +383,7 @@ class ServerPatchCheck extends CustomEmailNotification
             'updates' => $updates,
             'critical_packages_count' => $criticalPackages->count(),
             'security_updates' => $this->patchData['security_updates'] ?? null,
+            'automatic_security_updates' => $this->automaticSecurityUpdatesTime() !== null,
             'reboot_required' => $this->patchData['reboot_required'] ?? null,
             'host_security_summary' => $this->hostSecuritySummary(),
             'host_cves' => data_get($this->patchData, 'host_security.cves', []),
@@ -391,6 +409,37 @@ class ServerPatchCheck extends CustomEmailNotification
         }
 
         return $summary."\n";
+    }
+
+    /**
+     * The daily time of the automatic security updates, or null when they are off or not supported on the server.
+     */
+    private function automaticSecurityUpdatesTime(): ?string
+    {
+        $settings = $this->server->settings;
+        if (! $settings?->is_auto_security_updates_enabled || ! ConfigureAutomaticSecurityUpdates::supportFor($this->patchData['package_manager'] ?? null)) {
+            return null;
+        }
+
+        return (string) $settings->auto_security_updates_time;
+    }
+
+    /**
+     * Summary lines with the security and the other updates, and what the automatic security updates install.
+     */
+    private function updateBreakdown(): string
+    {
+        $securityUpdates = $this->patchData['security_updates'] ?? null;
+        if ($securityUpdates === null) {
+            return '';
+        }
+        $otherUpdates = max(0, ($this->patchData['total_updates'] ?? 0) - $securityUpdates);
+        $lines = "• Security Updates: {$securityUpdates}\n• Other Updates: {$otherUpdates}\n";
+        if (($time = $this->automaticSecurityUpdatesTime()) !== null) {
+            $lines .= "• Automatic security updates are configured to install security updates every day at {$time} (server time). Other updates are not installed automatically.\n";
+        }
+
+        return $lines;
     }
 
     /**

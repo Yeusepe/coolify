@@ -41,6 +41,7 @@ it('matches installed package versions without exporting container settings', fu
         'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'],
         'affected' => [['ecosystem' => 'npm', 'package' => 'example', 'ranges' => [['introduced' => '0', 'fixed' => '1.0.1']]]],
     ]])]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
     $inventory = ['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'api']], 'runtimes' => [], 'warnings' => []];
 
     $report = app(CveNowService::class)->check($inventory);
@@ -167,6 +168,7 @@ it('recognizes patched runtime releases when following the official advisory CDN
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response('', 302, ['Location' => 'https://f9gkulwameaj0boi.public.blob.vercel-storage.com/public/entries/CVE-2026-12345.json']),
         'f9gkulwameaj0boi.public.blob.vercel-storage.com/public/entries/CVE-2026-12345.json' => Http::response(['id' => 'CVE-2026-12345', 'title' => 'Node issue', 'severity' => ['cvss' => 9.1], 'affected' => [['package' => 'node', 'ranges' => [['introduced' => '23.0.0', 'fixed' => '24.22.1']]]]]),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'node', 'version' => $version, 'container' => 'api']]]);
 
@@ -186,6 +188,7 @@ it('restores missing release boundaries from the published CNA record', function
             ]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => $installed, 'container' => 'control']]]);
 
@@ -200,12 +203,13 @@ it('retains an uncertain advisory when its missing primary boundaries cannot be 
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'affected' => [['product' => 'node', 'ranges' => [['introduced' => '4.0']]]]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'node', 'version' => '24.22.1', 'container' => 'api']]]);
 
     expect($report['findings'])->toHaveCount(1);
     expect($report['findings'][0]['kind'])->toBe('Technology advisory. Check vendor applicability');
-    Http::assertSentCount(3);
+    Http::assertSentCount(5);
 });
 
 it('binds a reviewed fix to the exact image and keeps it visible separately', function () {
@@ -222,10 +226,115 @@ it('binds a reviewed fix to the exact image and keeps it visible separately', fu
     expect($service->applyReviews($reviewed, [])['findings'])->toBe([$finding]);
     $changed = $report;
     $changed['findings'][0]['advisory_modified_at'] = '2026-10-30T00:00:00Z';
-    expect($service->applyReviews($changed, [$review])['findings'])->toHaveCount(1);
+    $changed['findings'][0]['fixed'] = ['1.0.1', '2.0.0'];
+    expect($service->applyReviews($changed, [$review])['findings'])->toBe([]);
     $report['containers'][0]['image_id'] = 'sha256:'.str_repeat('b', 64);
     expect($service->applyReviews($report, [$review])['findings'])->toBe([$finding]);
 });
+
+function legacyCveReviewFingerprint(array $finding, string $imageId): string
+{
+    return hash('sha256', json_encode([$finding['id'], $finding['ecosystem'], $finding['package'], $finding['version'], $finding['advisory_modified_at'] ?? null, $finding['fixed'] ?? [], [$finding['contexts'][0] => [$imageId]]], JSON_THROW_ON_ERROR));
+}
+
+it('keeps matching reviews stored with the previous fingerprint format', function (string $status) {
+    $service = app(CveNowService::class);
+    $imageId = 'sha256:'.str_repeat('a', 64);
+    $finding = ['id' => 'CVE-2026-12345', 'ecosystem' => 'npm', 'package' => 'example', 'version' => '1.0.0', 'contexts' => ['API'], 'fixed' => ['1.0.1'], 'advisory_modified_at' => '2026-10-01T00:00:00Z'];
+    $report = ['findings' => [$finding], 'containers' => [['name' => 'api', 'resource' => 'API', 'image_id' => $imageId]]];
+    $review = ['fingerprint' => legacyCveReviewFingerprint($finding, $imageId), 'status' => $status, 'reason' => 'Reviewed before the format change.', 'source' => 'https://example.com/advisory'];
+
+    $reviewed = $service->applyReviews($report, [$review]);
+
+    expect($reviewed['findings'])->toBe([]);
+    expect($reviewed['reviewed_findings'][0]['review'])->toBe($review);
+})->with(['Verified image backport', 'Vendor backport verified', 'Not affected', 'Withdrawn advisory']);
+
+it('keeps release reviews across advisory edits and redeploys but not across version changes', function (string $status) {
+    $service = app(CveNowService::class);
+    $finding = ['id' => 'CVE-2026-12345', 'ecosystem' => 'npm', 'package' => 'example', 'version' => '1.0.0', 'contexts' => ['API'], 'fixed' => ['1.0.1'], 'advisory_modified_at' => '2026-10-01T00:00:00Z'];
+    $report = ['findings' => [$finding], 'containers' => [['name' => 'api', 'resource' => 'API', 'image_id' => 'sha256:'.str_repeat('a', 64)]]];
+    $review = ['fingerprint' => $service->findingFingerprint($finding, $report, $status), 'status' => $status, 'reason' => 'The vulnerable code path is not shipped.', 'source' => 'https://example.com/advisory'];
+    $edited = ['findings' => [[...$finding, 'fixed' => ['1.0.1', '0.9.9'], 'advisory_modified_at' => '2026-12-01T00:00:00Z']], 'containers' => [['name' => 'api', 'resource' => 'API', 'image_id' => 'sha256:'.str_repeat('b', 64)]]];
+    $upgraded = ['findings' => [[...$finding, 'version' => '1.0.2']], 'containers' => $report['containers']];
+
+    expect($service->applyReviews($edited, [$review])['findings'])->toBe([]);
+    expect($service->applyReviews($upgraded, [$review])['findings'])->toHaveCount(1);
+})->with(['Not affected', 'Withdrawn advisory']);
+
+it('restores voided release reviews from their recorded subject but not image reviews', function (string $status, int $active) {
+    $service = app(CveNowService::class);
+    $finding = ['id' => 'CVE-2026-12345', 'ecosystem' => 'npm', 'package' => 'example', 'version' => '1.0.0', 'contexts' => ['API'], 'fixed' => ['1.0.1', '1.1.0'], 'advisory_modified_at' => '2026-12-01T00:00:00Z'];
+    $report = ['findings' => [$finding], 'containers' => [['name' => 'api', 'resource' => 'API', 'image_id' => 'sha256:'.str_repeat('a', 64)]]];
+    $review = ['id' => 'CVE-2026-12345', 'package' => 'example', 'version' => '1.0.0', 'fingerprint' => str_repeat('c', 64), 'status' => $status, 'reason' => 'Installed release carries the vendor fix.', 'source' => 'https://example.com/advisory'];
+
+    expect($service->applyReviews($report, [$review])['findings'])->toHaveCount($active);
+    expect($service->applyReviews($report, [[...$review, 'version' => '1.0.1']])['findings'])->toHaveCount(1);
+})->with(['Not affected' => ['Not affected', 0], 'Verified image backport' => ['Verified image backport', 1]]);
+
+it('treats runtimes at or past the vendor fix on their own release branch as not affected', function (string $version, array $entry, array $products, bool $expected) {
+    expect(app(CveNowService::class)->pastFixedRelease($version, $entry, $products))->toBe($expected);
+})->with([
+    'Node.js at the fixed 24 release' => ['24.22.1', ['fixedInByProduct' => [['product' => 'Brotli', 'versions' => ['1.0.10', '1.1.1', '1.2.1']], ['product' => 'Node.js', 'versions' => ['22.23.4', '24.22.1', '26.12.1']]]], ['node', 'node.js', 'nodejs'], true],
+    'Node.js past the fixed 22 release' => ['22.24.0', ['fixedInByProduct' => [['product' => 'Node.js', 'versions' => ['22.23.4', '24.22.1', '26.12.1']]]], ['node', 'node.js', 'nodejs'], true],
+    'Node.js before the fix' => ['24.22.0', ['fixedInByProduct' => [['product' => 'Node.js', 'versions' => ['22.23.4', '24.22.1', '26.12.1']]]], ['node', 'node.js', 'nodejs'], false],
+    'Node.js on an unlisted branch' => ['25.1.0', ['fixedInByProduct' => [['product' => 'Node.js', 'versions' => ['22.23.4', '24.22.1', '26.12.1']]]], ['node', 'node.js', 'nodejs'], false],
+    'fix for another product' => ['1.2.1', ['fixedInByProduct' => [['product' => 'Brotli', 'versions' => ['1.2.1']]]], ['node', 'node.js', 'nodejs'], false],
+    'OpenSSL 3.5 past the fix' => ['3.5.9', ['fixedInByProduct' => [['product' => 'OpenSSL', 'versions' => ['3.5.4', '3.4.3', '3.3.5', '3.2.6', '3.0.18', '1.1.1zd', '1.0.2zm']]]], ['openssl'], true],
+    'OpenSSL 3.0 past the fix' => ['3.0.22', ['fixedInByProduct' => [['product' => 'OpenSSL', 'versions' => ['3.5.4', '3.0.18']]]], ['openssl'], true],
+    'OpenSSL 3.0 before the fix' => ['3.0.13', ['fixedInByProduct' => [['product' => 'OpenSSL', 'versions' => ['3.5.4', '3.0.18']]]], ['openssl'], false],
+    'OpenSSL 3.6 without a listed fix' => ['3.6.1', ['fixedInByProduct' => [['product' => 'OpenSSL', 'versions' => ['3.5.4', '3.0.18']]]], ['openssl'], false],
+    'single fix keeps a newer minor branch' => ['8.5.11', ['fixedInByProduct' => [['product' => 'PHP', 'versions' => ['8.4.27']]]], ['php'], false],
+    'affected range fix' => ['8.4.27', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.27']]]]], ['php'], true],
+    'release inside a range reintroduced after the fix' => ['8.4.29', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.28'], ['introduced' => '8.4.28', 'fixed' => '8.4.31']]]]], ['php'], false],
+    'release past the reintroduced range fix' => ['8.4.31', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.28'], ['introduced' => '8.4.28', 'fixed' => '8.4.31']]]]], ['php'], true],
+    'unparsable installed release' => ['24.22.1-nightly', ['fixedInByProduct' => [['product' => 'Node.js', 'versions' => ['24.22.1']]]], ['node'], false],
+]);
+
+it('drops runtime matches that CVE.now lists as fixed releases, including threats found through Enclave', function (string $version, int $expected) {
+    Http::preventStrayRequests();
+    $entry = ['id' => 'CVE-2026-111497', 'title' => 'node2shell', 'severity' => ['cvss' => 9.8], 'exploitation' => ['kev' => ['dateAdded' => '2026-10-27']],
+        'fixedInByProduct' => [['product' => 'Brotli', 'versions' => ['1.0.10', '1.1.1', '1.2.1']], ['product' => 'Node.js', 'versions' => ['22.23.4', '24.22.1', '26.12.1']]],
+        'affected' => [['product' => 'Brotli', 'ranges' => [['introduced' => '1.0.3', 'fixed' => '1.0.10']]]]];
+    Http::fake([
+        'cve.now/feed*' => Http::response(['items' => []]),
+        'cve.now/api/v1/entries/CVE-2026-111497' => Http::response($entry),
+        'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat(['cveId' => 'CVE-2026-111497', 'products' => ['Node.js'], 'affected' => []])]]),
+        'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
+    ]);
+    fakeQuietCveFeeds('zero-wire');
+
+    $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'node', 'version' => $version, 'container' => 'api']]]);
+
+    expect($report['findings'])->toHaveCount($expected);
+    Http::assertSent(fn ($request) => $request->url() === 'https://cve.now/api/v1/entries/CVE-2026-111497');
+})->with(['fixed release' => ['24.22.1', 0], 'vulnerable release' => ['24.22.0', 1]]);
+
+function cveUrgencyFinding(array $overrides = []): array
+{
+    return [...['id' => 'CVE-2026-12345', 'score' => 9.1, 'known_exploited' => false, 'contexts' => ['Public API']], ...$overrides];
+}
+
+it('sends immediate alerts only for exploitation or a public exploit on an internet-facing resource', function (array $finding, array $detail, string $expected) {
+    $exposure = ['Public API' => true, 'Internal worker' => false];
+
+    expect(app(CveNowService::class)->notificationUrgency($finding, $detail, $exposure))->toBe($expected);
+})->with([
+    'known exploited on an internal resource' => [cveUrgencyFinding(['known_exploited' => true, 'contexts' => ['Internal worker'], 'score' => 5.0]), [], 'urgent'],
+    'KEV listing in the full entry' => [cveUrgencyFinding(['contexts' => ['Internal worker']]), ['exploitation' => ['kev' => ['dateAdded' => '2026-10-27']]], 'urgent'],
+    'SSVC active exploitation' => [cveUrgencyFinding(['contexts' => ['Internal worker']]), ['ssvc' => ['exploitation' => 'active']], 'urgent'],
+    'active exploitation outweighs specific setups' => [cveUrgencyFinding(), ['ssvc' => ['exploitation' => 'active'], 'exposure' => 'Specific setups only'], 'urgent'],
+    'public proof of concept on an internet-facing resource' => [cveUrgencyFinding(), ['exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]], 'urgent'],
+    'SSVC proof of concept on an internet-facing resource' => [cveUrgencyFinding(), ['ssvc' => ['exploitation' => 'poc']], 'urgent'],
+    'EPSS threshold on an internet-facing resource' => [cveUrgencyFinding(), ['exploitation' => ['epssReached' => ['date' => '2026-11-02']]], 'urgent'],
+    'exploit on a resource that could not be classified' => [cveUrgencyFinding(['contexts' => ['unknown-container']]), ['exploitation' => ['nuclei' => ['templates' => ['http/cves/example.yaml']]]], 'urgent'],
+    'proof of concept only on an internal resource' => [cveUrgencyFinding(['contexts' => ['Internal worker']]), ['exploitation' => ['metasploit' => ['modules' => ['exploit/example']]]], 'digest'],
+    'empty exploit lists' => [cveUrgencyFinding(), ['exploitation' => ['githubPoc' => ['repos' => []], 'kev' => null], 'ssvc' => ['exploitation' => 'none']], 'digest'],
+    'severity alone on an internet-facing resource' => [cveUrgencyFinding(), [], 'digest'],
+    'exploit that needs a specific setup' => [cveUrgencyFinding(), ['exploitation' => ['exploitDb' => ['ids' => ['12345']]], 'exposure' => 'Specific setups only'], 'quiet'],
+    'rejected advisory' => [cveUrgencyFinding(), ['status' => 'rejected', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]], 'quiet'],
+    'medium severity without a signal' => [cveUrgencyFinding(['score' => 5.3]), [], 'quiet'],
+]);
 
 it('does not dismiss a finding without complete image provenance or a valid review', function () {
     $service = app(CveNowService::class);
@@ -261,6 +370,7 @@ it('enriches matching advisory IDs and aliases without uploading inventory or du
         ]]),
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat(['aliases' => ['GHSA-abcd-1234-5678'], 'stage' => $stage]), enclaveCveThreat(['cveId' => 'ZDI-CAN-33367', 'products' => ['Linux'], 'affected' => []])]]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $inventory = ['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'private-container']], 'runtimes' => []];
     $service = app(CveNowService::class);
 
@@ -271,7 +381,7 @@ it('enriches matching advisory IDs and aliases without uploading inventory or du
     expect($report['findings'][0])->toMatchArray(['id' => $id, 'known_exploited' => $exploited, 'score' => 5.0, 'enclave' => ['url' => 'https://app.enclave.ai/threat-feed/CVE-2026-12345', 'id' => 'CVE-2026-12345', 'stage' => $stage, 'ransomware' => true]]);
     expect($report['enclave_updated_at'])->toBe('2026-11-01T12:00:00Z');
     Http::assertSent(fn ($request) => $request->url() === 'https://api.enclave.ai/v1/threats' && $request->method() === 'GET' && $request->data() === []);
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 })->with([
     'confirmed CVE' => ['CVE-2026-12345', 'exploited', true],
     'unconfirmed alias' => ['GHSA-abcd-1234-5678', 'reported', false],
@@ -288,6 +398,7 @@ it('discovers runtime threats absent from CVE.now and uses primary version bound
             'containers' => ['cna' => ['affected' => [['product' => 'PHP', 'versions' => [['status' => 'affected', 'version' => '8.4.0', 'lessThan' => '8.4.27']]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('zero-wire', 'cve-entries');
 
     $report = app(CveNowService::class)->check(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => $version, 'container' => 'control'], ['name' => 'php', 'version' => $version, 'container' => 'api']]]);
 
@@ -295,7 +406,7 @@ it('discovers runtime threats absent from CVE.now and uses primary version bound
     if ($count) {
         expect($report['findings'][0])->toMatchArray(['kind' => 'Runtime version range match', 'fixed' => ['8.4.27'], 'contexts' => ['control', 'api'], 'url' => 'https://app.enclave.ai/threat-feed/CVE-2026-12345', 'known_exploited' => true, 'advisory_modified_at' => '2026-11-01T12:00:00Z']);
     }
-    Http::assertSentCount(3);
+    Http::assertSentCount($count ? 5 : 4);
 })->with(['affected' => ['8.4.26', 1], 'fixed boundary' => ['8.4.27', 0], 'new branch' => ['8.5.12', 0]]);
 
 it('keeps Enclave runtime threats review-only when primary boundaries cannot be verified', function () {
@@ -305,12 +416,13 @@ it('keeps Enclave runtime threats review-only when primary boundaries cannot be 
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat()]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('zero-wire', 'cve-entries');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']]]);
 
     expect($report['findings'])->toHaveCount(1);
     expect($report['findings'][0])->toMatchArray(['kind' => 'Technology advisory. Check vendor applicability', 'fixed' => []]);
-    Http::assertSentCount(3);
+    Http::assertSentCount(5);
 });
 
 it('merges overlapping runtime advisories and ignores unrelated product names', function (string $id) {
@@ -321,6 +433,7 @@ it('merges overlapping runtime advisories and ignores unrelated product names', 
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => [enclaveCveThreat(['aliases' => ['GHSA-abcd-1234-5678']]), enclaveCveThreat(['cveId' => 'CVE-2026-12346', 'products' => ['YouPHPTube'], 'affected' => [['product' => 'YouPHPTube']]])]]),
         'raw.githubusercontent.com/CVEProject/cvelistV5/*' => Http::response([], 503),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']]]);
 
@@ -340,6 +453,7 @@ it('resolves uncertain runtime aliases using authoritative ranges discovered thr
             'containers' => ['cna' => ['affected' => [['product' => 'PHP', 'versions' => [['status' => 'affected', 'version' => '8.4.0', 'lessThan' => '8.4.27']]]]]],
         ]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['runtimes' => [['name' => 'php', 'version' => $version, 'container' => 'control'], ['name' => 'php', 'version' => $version, 'container' => 'api']]]);
 
@@ -347,7 +461,7 @@ it('resolves uncertain runtime aliases using authoritative ranges discovered thr
     if ($count) {
         expect($report['findings'][0])->toMatchArray(['id' => 'GHSA-abcd-1234-5678', 'kind' => 'Runtime version range match', 'fixed' => ['8.4.27'], 'contexts' => ['control', 'api'], 'url' => 'https://cve.now/GHSA-abcd-1234-5678', 'known_exploited' => true]);
     }
-    Http::assertSentCount(4);
+    Http::assertSentCount(5);
 })->with(['confirmed affected' => ['8.4.26', 1], 'confirmed patched' => ['8.4.27', 0]]);
 
 it('retains CVE.now findings with a visible warning when Enclave fails validation or availability', function (array $body, int $status) {
@@ -358,6 +472,7 @@ it('retains CVE.now findings with a visible warning when Enclave fails validatio
         ]]),
         'api.enclave.ai/v1/threats' => Http::response($body, $status, ['Location' => 'http://127.0.0.1/secrets']),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0']]]);
 
@@ -365,7 +480,7 @@ it('retains CVE.now findings with a visible warning when Enclave fails validatio
     expect($report['error'])->toBeNull();
     expect($report['enclave_updated_at'])->toBeNull();
     expect($report['warnings'])->toContain('Enclave threat intelligence is unavailable. CVE.now results are retained; exploitation signals may be incomplete.');
-    Http::assertSentCount(3);
+    Http::assertSentCount(4);
 })->with([
     'unavailable' => [[], 503],
     'redirect' => [[], 302],

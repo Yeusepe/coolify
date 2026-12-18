@@ -10,7 +10,10 @@ use App\Models\InstanceSettings;
 use App\Models\Project;
 use App\Models\Server;
 use App\Models\Service;
+use App\Models\ServiceApplication;
+use App\Models\ServiceDatabase;
 use App\Models\StandaloneDocker;
+use App\Models\StandalonePostgresql;
 use App\Models\Team;
 use App\Models\User;
 use App\Notifications\Server\VulnerabilitiesFound;
@@ -56,11 +59,12 @@ it('saves the core report and notification markers before optional CWE enrichmen
         ...cveCheckRoutes([['id' => 'CVE-2026-12345', 'severity' => ['cvss' => 5.0], 'exploitation' => ['kev' => true], 'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'], 'affected' => []]]),
         'api.enclave.ai/v1/threats' => Http::response(['ok' => true, 'ranAt' => '2026-11-01T12:00:00Z', 'threats' => []]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'API']], 'runtimes' => [], 'containers' => [], 'warnings' => []]));
     $this->mock(CweService::class, function ($mock) use ($service, $server) {
         $mock->shouldReceive('enrich')->once()->andReturnUsing(function ($report) use ($service, $server) {
             expect($service->report($server))->toEqual($report);
-            expect($report['notified'])->toHaveCount(1);
+            expect($report['notified_keys'])->toBe(['CVE-2026-12345|npm|example']);
             Notification::assertSentTo($server->team, VulnerabilitiesFound::class);
 
             return [...$report, 'warnings' => ['CWE lookup unavailable']];
@@ -148,14 +152,15 @@ it('rejects unversioned additional packages without saving or queuing them', fun
     Queue::assertNotPushed(ServerVulnerabilityCheckJob::class);
 });
 
-it('does not notify again for unchanged high severity matches', function () {
+it('does not notify again for an unchanged known exploited match', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
     Notification::fake();
     $server->team->discordNotificationSettings()->updateOrCreate([], ['discord_enabled' => true, 'discord_webhook_url' => 'https://discord.com/api/webhooks/test/test', 'server_patch_discord_notifications' => true]);
     expect($server->isFunctional())->toBeTrue();
     Http::preventStrayRequests();
-    Http::fake([...cveCheckRoutes([['id' => 'CVE-2026-12345', 'title' => 'Example issue', 'severity' => ['cvss' => 9.1], 'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'], 'affected' => []]])]);
+    Http::fake([...cveCheckRoutes([['id' => 'CVE-2026-12345', 'title' => 'Example issue', 'severity' => ['cvss' => 9.1], 'exploitation' => ['kev' => true], 'matched' => ['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0'], 'affected' => []]])]);
+    fakeQuietCveFeeds('enclave', 'zero-wire', 'cve-record');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'container' => 'api']], 'runtimes' => [], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);
@@ -186,6 +191,7 @@ it('preserves positive exploitation signals and alerts when resolving low severi
         ]),
         'www.php.net/releases/*' => Http::response(['version' => '8.4.27']),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => '8.4.26', 'container' => 'control']], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);
@@ -196,8 +202,8 @@ it('preserves positive exploitation signals and alerts when resolving low severi
     expect($report['findings'][0])->toMatchArray(['id' => 'GHSA-abcd-1234-5678', 'kind' => 'Runtime version range match', 'score' => 5.0]);
     Notification::assertSentTimes(VulnerabilitiesFound::class, $expectedExploited ? 1 : 0);
     expect($report['findings'][0]['known_exploited'])->toBe($expectedExploited);
-    expect($report['notified'])->toHaveCount($expectedExploited ? 1 : 0);
-    Http::assertSentCount(5);
+    expect($report['notified_keys'])->toHaveCount($expectedExploited ? 1 : 0);
+    Http::assertSentCount(6);
 })->with([
     'CVE.now exploited, Enclave unconfirmed' => [true, 'reported', true],
     'CVE.now exploited, Enclave public exploit' => [true, 'exploit_public', true],
@@ -216,12 +222,13 @@ it('keeps uncertain runtime advisories visible without urgent notifications', fu
         'cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'title' => 'Review needed', 'severity' => ['cvss' => 9.8], 'affected' => [['product' => 'PHP', 'ranges' => []]]]),
         'www.php.net/releases/*' => Http::response(['version' => '8.4.27']),
     ]);
+    fakeQuietCveFeeds('enclave', 'zero-wire', 'cve-record');
     $service = $this->partialMock(CveNowService::class, fn ($mock) => $mock->shouldReceive('collect')->andReturn(['packages' => [], 'runtimes' => [['name' => 'php', 'version' => '8.4.27', 'container' => 'control']], 'containers' => [], 'warnings' => []]));
 
     (new ServerVulnerabilityCheckJob($server))->handle($service);
 
     expect($service->report($server)['findings'])->toHaveCount(1)
-        ->and($service->report($server)['notified'])->toBe([]);
+        ->and($service->report($server)['notified_keys'])->toBe([]);
     Notification::assertNothingSent();
 });
 
@@ -325,4 +332,284 @@ it('does not claim an empty Zero Wire feed when the optional source is unavailab
     Livewire::test(Vulnerabilities::class, ['server_uuid' => $server->uuid])
         ->assertSee('Cloudflare Zero Wire is unavailable.')
         ->assertDontSee('No relevant briefings in the current Zero Wire feed.');
+});
+
+function cveNotificationFinding(array $overrides = []): array
+{
+    return [...[
+        'id' => 'CVE-2026-12345', 'title' => 'Example issue', 'score' => 9.1, 'known_exploited' => false, 'package' => 'example', 'version' => '1.0.0',
+        'ecosystem' => 'npm', 'contexts' => ['Public API'], 'kind' => 'Package version match', 'fixed' => ['1.0.1'], 'advisory_modified_at' => null,
+        'cve_ids' => ['CVE-2026-12345'], 'url' => 'https://cve.now/CVE-2026-12345',
+    ], ...$overrides];
+}
+
+function cveEnableServerPatchAlerts(Server $server): void
+{
+    $server->team->discordNotificationSettings()->updateOrCreate([], ['discord_enabled' => true, 'discord_webhook_url' => 'https://discord.com/api/webhooks/test/test', 'server_patch_discord_notifications' => true]);
+}
+
+function cveNotificationService(array ...$runs): CveNowService
+{
+    test()->mock(CweService::class, fn ($mock) => $mock->shouldReceive('enrich')->andReturnUsing(fn (array $report) => $report));
+
+    return test()->partialMock(CveNowService::class, function ($mock) use ($runs) {
+        $mock->shouldReceive('collect')->andReturn(['packages' => [], 'runtimes' => [], 'containers' => [], 'warnings' => []]);
+        $mock->shouldReceive('check')->andReturn(...array_map(fn (array $findings) => ['checked_at' => now()->toIso8601String(), 'containers' => [], 'warnings' => [], 'findings' => $findings, 'error' => null], $runs));
+    });
+}
+
+function cveNotificationApplication(Server $server, string $name, ?string $fqdn): Application
+{
+    $project = Project::factory()->create(['team_id' => $server->team_id]);
+    $environment = Environment::factory()->create(['project_id' => $project->id]);
+
+    return Application::factory()->create([...array_filter(['fqdn' => $fqdn]), 'name' => $name, 'environment_id' => $environment->id, 'destination_id' => $server->standaloneDockers()->firstOrFail()->id, 'destination_type' => StandaloneDocker::class]);
+}
+
+it('records existing findings without notifying on the first run with stable keys', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/*' => Http::response(['exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]])]);
+    $exploited = cveNotificationFinding(['known_exploited' => true]);
+    $service = cveNotificationService(
+        [$exploited, cveNotificationFinding(['id' => 'CVE-2026-22222', 'version' => '1.0.1', 'fixed' => ['1.0.2']])],
+        [$exploited, cveNotificationFinding(['id' => 'CVE-2026-33333', 'known_exploited' => true])],
+    );
+    $service->saveReport($server, ['checked_at' => '2026-12-16T00:00:00Z', 'findings' => [cveNotificationFinding(['id' => 'CVE-2026-22222'])], 'notified' => [str_repeat('a', 64)]]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Http::assertNothingSent();
+    expect($service->report($server))->toMatchArray([
+        'error' => null,
+        'notified' => [str_repeat('a', 64)],
+        'notified_keys' => ['CVE-2026-22222|npm|example', 'CVE-2026-12345|npm|example'],
+        'exploited_keys' => ['CVE-2026-12345|npm|example'],
+        'digest_pending' => [],
+    ]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => $notification->findings === [['id' => 'CVE-2026-33333']] && ! $notification->digest);
+});
+
+it('announces an advisory once per package across versions and fix list changes', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    $service = cveNotificationService(
+        [cveNotificationFinding(['known_exploited' => true, 'version' => '1.0.0']), cveNotificationFinding(['known_exploited' => true, 'version' => '1.0.3', 'contexts' => ['Worker']])],
+        [cveNotificationFinding(['known_exploited' => true, 'version' => '1.0.4', 'fixed' => ['1.0.1', '1.0.5']])],
+    );
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => $notification->findings === [['id' => 'CVE-2026-12345']]);
+    expect($service->report($server)['notified_keys'])->toBe(['CVE-2026-12345|npm|example']);
+});
+
+it('alerts for a public exploit on an internet-facing application but not on an internal one', function (?string $fqdn, int $alerts, array $digest) {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    cveNotificationApplication($server, 'Public API', $fqdn);
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake([
+        'cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]], 'exposure' => 'Default setups']),
+        'cve.now/api/v1/entries/*' => Http::response([], 500),
+    ]);
+    $service = cveNotificationService([cveNotificationFinding(), cveNotificationFinding(['id' => 'CVE-2026-44444', 'package' => 'other', 'score' => 6.5])]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, $alerts);
+    expect($service->report($server))->toMatchArray(['notified_keys' => ['CVE-2026-12345|npm|example'], 'digest_pending' => $digest]);
+    Http::assertNotSent(fn ($request) => str_contains($request->url(), 'CVE-2026-44444'));
+})->with([
+    'domain configured' => ['https://api.example.com', 1, []],
+    'no domain' => [null, 0, [['key' => 'CVE-2026-12345|npm|example', 'id' => 'CVE-2026-12345']]],
+]);
+
+it('retries the decision on a later run when advisory details are unavailable', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::sequence()->push([], 503)->push([], 503)->push([], 503)->push(['id' => 'CVE-2026-12345', 'ssvc' => ['exploitation' => 'poc']])]);
+    Sleep::fake();
+    $service = cveNotificationService([cveNotificationFinding()], [cveNotificationFinding()]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Sleep::assertSleptTimes(2);
+    expect($service->report($server)['notified_keys'])->toBe([]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    expect($service->report($server)['notified_keys'])->toBe(['CVE-2026-12345|npm|example']);
+});
+
+it('sends other new high severity matches once a day in one summary', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/*' => Http::response(['ssvc' => ['exploitation' => 'none']])]);
+    $this->freezeTime();
+    $first = cveNotificationFinding(['contexts' => ['Internal worker']]);
+    $second = cveNotificationFinding(['id' => 'CVE-2026-22222', 'contexts' => ['Internal worker']]);
+    $fixed = cveNotificationFinding(['id' => 'CVE-2026-33333', 'package' => 'removed']);
+    $service = cveNotificationService([$first, $fixed], [$first, $second], [$first, $second]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => $notification->digest && $notification->findings === [
+        ['key' => 'CVE-2026-12345|npm|example', 'id' => 'CVE-2026-12345'],
+        ['key' => 'CVE-2026-22222|npm|example', 'id' => 'CVE-2026-22222'],
+    ]);
+    expect($service->report($server))->toMatchArray(['digest_pending' => [], 'digest_sent_at' => now()->toIso8601String()]);
+});
+
+it('alerts once when an announced match becomes known exploited', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    $service = cveNotificationService([cveNotificationFinding(['score' => 5.0])], [cveNotificationFinding(['score' => 5.0, 'known_exploited' => true])], [cveNotificationFinding(['score' => 5.0, 'known_exploited' => true])]);
+    $service->saveReport($server, ['checked_at' => '2026-12-16T00:00:00Z', 'findings' => [], 'notified_keys' => ['CVE-2026-12345|npm|example']]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    expect($service->report($server)['exploited_keys'])->toBe(['CVE-2026-12345|npm|example']);
+});
+
+it('alerts once when a public exploit appears later for a match in the daily summary', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    cveNotificationApplication($server, 'Public API', 'https://api.example.com');
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::sequence()
+        ->push(['id' => 'CVE-2026-12345', 'ssvc' => ['exploitation' => 'none']])
+        ->push(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]], 'exposure' => 'Default setups'])
+        ->whenEmpty(Http::response(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]]))]);
+    $this->freezeTime();
+    $service = cveNotificationService(...array_fill(0, 4, [cveNotificationFinding()]));
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Http::assertSentCount(1);
+
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => ! $notification->digest && $notification->findings === [['id' => 'CVE-2026-12345']]);
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    expect($service->report($server)['digest_pending'])->toBe([])
+        ->and($service->report($server)['urgent_keys'])->toBe(['CVE-2026-12345|npm|example']);
+    Http::assertSentCount(2);
+});
+
+it('alerts when any installed version of a package runs on an internet-facing application', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    cveNotificationApplication($server, 'Internal worker', null);
+    cveNotificationApplication($server, 'Public API', 'https://api.example.com');
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]])]);
+    $service = cveNotificationService([
+        cveNotificationFinding(['version' => '1.0.0', 'contexts' => ['Internal worker']]),
+        cveNotificationFinding(['version' => '1.0.3', 'contexts' => ['Public API']]),
+    ]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => ! $notification->digest && $notification->findings === [['id' => 'CVE-2026-12345']]);
+    expect($service->report($server))->toMatchArray(['digest_pending' => [], 'urgent_keys' => ['CVE-2026-12345|npm|example']]);
+});
+
+it('does not check announced findings again after the first run with stable keys', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    Notification::fake();
+    Http::preventStrayRequests();
+    $this->freezeTime();
+    $service = cveNotificationService([cveNotificationFinding()], [cveNotificationFinding()]);
+    $service->saveReport($server, ['checked_at' => '2026-12-16T00:00:00Z', 'findings' => [cveNotificationFinding()], 'notified' => [str_repeat('a', 64)]]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+    $this->travel(25)->hours();
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertNothingSent();
+    Http::assertNothingSent();
+    expect($service->report($server)['urgent_keys'])->toBe(['CVE-2026-12345|npm|example']);
+});
+
+it('classifies a Compose application published through its service domains as internet-facing', function () {
+    $server = cveMonitoringServer();
+    $public = cveNotificationApplication($server, 'Compose site', null);
+    $public->forceFill(['build_pack' => 'dockercompose', 'fqdn' => null, 'ports_mappings' => null, 'docker_compose_domains' => json_encode(['web' => ['domain' => 'https://site.example.com']])])->save();
+    $internal = cveNotificationApplication($server, 'Compose worker', null);
+    $internal->forceFill(['build_pack' => 'dockercompose', 'fqdn' => null, 'ports_mappings' => null, 'docker_compose_domains' => json_encode(['worker' => ['domain' => '']])])->save();
+
+    expect(app(CveNowService::class)->resourceExposure($server))->toMatchArray(['Compose site' => true, 'Compose worker' => false]);
+});
+
+it('classifies resources as internet-facing from their Coolify domains and public ports', function () {
+    $server = cveMonitoringServer();
+    $public = cveNotificationApplication($server, 'Public API', 'https://api.example.com');
+    cveNotificationApplication($server, 'Internal worker', null);
+    $service = Service::factory()->create(['name' => 'Midday infrastructure', 'environment_id' => $public->environment_id, 'server_id' => $server->id, 'destination_id' => $server->standaloneDockers()->firstOrFail()->id]);
+    ServiceApplication::create(['name' => 'studio', 'service_id' => $service->id]);
+    ServiceApplication::create(['name' => 'storage', 'fqdn' => 'https://storage.example.com', 'service_id' => $service->id]);
+    ServiceDatabase::create(['name' => 'db', 'image' => 'postgres:17', 'service_id' => $service->id]);
+    StandalonePostgresql::create(['name' => 'Reports database', 'postgres_user' => 'postgres', 'postgres_password' => 'password', 'postgres_db' => 'reports', 'image' => 'postgres:17', 'is_public' => true, 'environment_id' => $public->environment_id, 'destination_id' => $server->standaloneDockers()->firstOrFail()->id, 'destination_type' => StandaloneDocker::class]);
+    $otherProject = Project::factory()->create(['team_id' => Team::factory()->create()->id]);
+    Application::factory()->create(['name' => 'Other team app', 'fqdn' => 'https://other.example.com', 'environment_id' => Environment::factory()->create(['project_id' => $otherProject->id])->id, 'destination_id' => $server->standaloneDockers()->firstOrFail()->id, 'destination_type' => StandaloneDocker::class]);
+
+    $exposure = app(CveNowService::class)->resourceExposure($server);
+
+    expect($exposure)->toMatchArray([
+        'Public API' => true,
+        'Internal worker' => false,
+        'Midday infrastructure' => true,
+        'Midday infrastructure / studio' => false,
+        'Midday infrastructure / storage' => true,
+        'Midday infrastructure / db' => false,
+        'Reports database' => true,
+        'racconify / PostgreSQL' => false,
+    ]);
+    expect($exposure)->not->toHaveKey('Other team app');
 });

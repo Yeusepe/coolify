@@ -5,6 +5,7 @@ use App\Models\PrivateKey;
 use Carbon\Carbon;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
@@ -126,6 +127,23 @@ function githubApiUrlFromHtmlUrl(string $htmlUrl): string
 }
 
 /**
+ * The API URL of githubApiUrlFromHtmlUrl(), or null while the HTML URL has no scheme or host (a form field
+ * that the user still types). Validation of the HTML URL then reports the problem.
+ */
+function githubApiUrlFromHtmlUrlOrNull(?string $htmlUrl): ?string
+{
+    if (blank($htmlUrl)) {
+        return null;
+    }
+
+    try {
+        return githubApiUrlFromHtmlUrl($htmlUrl);
+    } catch (InvalidArgumentException) {
+        return null;
+    }
+}
+
+/**
  * Normalize a GitHub organization slug by trimming surrounding slashes and whitespace.
  *
  * @param  string|null  $organization  The raw organization value
@@ -192,6 +210,38 @@ function isTransientGithubFailure(Throwable $exception): bool
         || ($exception instanceof RequestException && $exception->response->serverError());
 }
 
+/**
+ * GitHub answers a rate-limited request with 403 or 429, the same status as a missing permission.
+ * Returns a message that tells when to try again, or null when the failure is not a rate limit.
+ *
+ * @see https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit
+ */
+function githubRateLimitMessage(Response $response): ?string
+{
+    if (! in_array($response->status(), [403, 429], true)) {
+        return null;
+    }
+
+    $retryAfter = $response->header('Retry-After');
+    $reset = $response->header('X-RateLimit-Reset');
+    $errorMessage = (string) data_get($response->json(), 'message', '');
+
+    if ($response->header('X-RateLimit-Remaining') !== '0' && ! is_numeric($retryAfter) && ! Str::contains($errorMessage, 'rate limit', ignoreCase: true)) {
+        return null;
+    }
+
+    $retryAt = match (true) {
+        is_numeric($retryAfter) => CarbonImmutable::now('UTC')->addSeconds((int) $retryAfter),
+        is_numeric($reset) => CarbonImmutable::createFromTimestampUTC((int) $reset),
+        default => CarbonImmutable::now('UTC')->addMinute(),
+    };
+
+    $message = 'GitHub API rate limit exceeded. Try again after '.$retryAt->format('Y-m-d H:i:s').' UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api.';
+    $requestId = $response->header('X-GitHub-Request-Id');
+
+    return filled($requestId) ? "{$message} GitHub request ID: {$requestId}." : $message;
+}
+
 function githubAppPrivateKey(GithubApp $source): ?PrivateKey
 {
     $privateKey = $source->privateKey;
@@ -199,7 +249,10 @@ function githubAppPrivateKey(GithubApp $source): ?PrivateKey
     return $privateKey?->team_id === $source->team_id ? $privateKey : null;
 }
 
-function generateGithubToken(GithubApp $source, string $type)
+/**
+ * @param  int|null  $timeout  Seconds for each request to GitHub. Null keeps the HTTP client default.
+ */
+function generateGithubToken(GithubApp $source, string $type, ?int $timeout = null)
 {
     $privateKey = githubAppPrivateKey($source) ?? throw new RuntimeException('Private key not found for this GitHub App.');
 
@@ -218,8 +271,8 @@ function generateGithubToken(GithubApp $source, string $type)
 
     return match ($type) {
         'jwt' => $jwt,
-        'installation' => (function () use ($source, $jwt) {
-            $response = Http::GitSource($source->api_url)->withHeaders([
+        'installation' => (function () use ($source, $jwt, $timeout) {
+            $response = githubRequestTimeout(Http::GitSource($source->api_url), $timeout)->withHeaders([
                 'Authorization' => "Bearer $jwt",
                 'Accept' => 'application/vnd.github.machine-man-preview+json',
             ])->retry(3, fn (int $attempt) => $attempt * 1000, isTransientGithubFailure(...), throw: false)->post("{$source->api_url}/app/installations/{$source->installation_id}/access_tokens");
@@ -239,9 +292,17 @@ function generateGithubToken(GithubApp $source, string $type)
     };
 }
 
-function generateGithubInstallationToken(GithubApp $source)
+function generateGithubInstallationToken(GithubApp $source, ?int $timeout = null)
 {
-    return $source->installationToken();
+    return $source->installationToken($timeout);
+}
+
+/**
+ * Limits how long a request waits for GitHub, both to connect and for the whole answer.
+ */
+function githubRequestTimeout(PendingRequest $request, ?int $timeout): PendingRequest
+{
+    return $timeout === null ? $request : $request->connectTimeout($timeout)->timeout($timeout);
 }
 
 function generateGithubJwt(GithubApp $source)
@@ -249,7 +310,7 @@ function generateGithubJwt(GithubApp $source)
     return generateGithubToken($source, 'jwt');
 }
 
-function githubApi(?GithubApp $source, string $endpoint, string $method = 'get', ?array $data = null, bool $throwError = true)
+function githubApi(?GithubApp $source, string $endpoint, string $method = 'get', ?array $data = null, bool $throwError = true, ?int $timeout = null)
 {
     if (is_null($source)) {
         throw new Exception('Source is required for API calls');
@@ -259,9 +320,9 @@ function githubApi(?GithubApp $source, string $endpoint, string $method = 'get',
         throw new InvalidArgumentException("Unsupported source type: {$source->getMorphClass()}");
     }
 
-    $request = $source->is_public
+    $request = githubRequestTimeout($source->is_public
         ? Http::GitHub($source->api_url)
-        : Http::GitHub($source->api_url, generateGithubInstallationToken($source));
+        : Http::GitHub($source->api_url, generateGithubInstallationToken($source, $timeout)), $timeout);
 
     // Only reads are retried: a repeated POST could create a second pull request comment.
     if (strtolower($method) === 'get') {
@@ -284,7 +345,8 @@ function githubApi(?GithubApp $source, string $endpoint, string $method = 'get',
             "Error: {$errorMessage}<br>".
             'Rate Limit Status:<br>'.
             "- Remaining Calls: {$remainingCalls}<br>".
-            "- Reset Time: {$resetTime} UTC"
+            "- Reset Time: {$resetTime} UTC",
+            $response->status()
         );
     }
 
@@ -379,6 +441,7 @@ function getInstallationPath(GithubApp $source): string
         'action' => 'install',
         'github_app_id' => $source->id,
         'team_id' => $source->team_id,
+        'user_id' => auth()->id(),
     ], now()->addMinutes(60));
 
     return rtrim($source->html_url, '/')."/{$path}/installations/new?".http_build_query(['state' => $state]);
@@ -400,14 +463,14 @@ function loadRepositoryByPage(GithubApp $source, string $token, int $page)
 {
     $response = Http::GitHub($source->api_url, $token)
         ->timeout(20)
-        ->retry(3, 200, throw: false)
+        ->retry(3, 200, isTransientGithubFailure(...), throw: false)
         ->get('/installation/repositories', [
             'per_page' => 100,
             'page' => $page,
         ]);
     $json = $response->json();
     if ($response->status() !== 200) {
-        $error = data_get($json, 'message', "HTTP {$response->status()}");
+        $error = githubRateLimitMessage($response) ?? data_get($json, 'message', "HTTP {$response->status()}");
 
         throw new RuntimeException("Failed to load repositories for {$source->name} with error: ".$error);
     }

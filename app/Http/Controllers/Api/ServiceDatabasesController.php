@@ -31,9 +31,12 @@ class ServiceDatabasesController extends Controller
             new OA\Parameter(name: 'uuid', in: 'path', description: 'Service UUID.', required: true, schema: new OA\Schema(type: 'string')),
             new OA\Parameter(name: 'database_uuid', in: 'path', description: 'Service database UUID.', required: true, schema: new OA\Schema(type: 'string')),
         ],
+        requestBody: new OA\RequestBody(required: true, content: new OA\MediaType(mediaType: 'multipart/form-data', schema: new OA\Schema(ref: '#/components/schemas/DatabaseImportUpload'))),
         responses: [
             new OA\Response(response: 201, description: 'Upload completed'),
             new OA\Response(response: 422, ref: '#/components/responses/422'),
+            new OA\Response(response: 429, description: 'Too many uploads at the same time.'),
+            new OA\Response(response: 507, description: 'The backup uploads of the team or of all teams use their storage limit, or the Coolify host has not enough free disk space.'),
         ]
     )]
     public function upload_import(Request $request): JsonResponse
@@ -332,19 +335,24 @@ class ServiceDatabasesController extends Controller
         }
 
         $isPublic = $payload['is_public'] ?? $serviceDatabase->is_public;
-        $publicPort = $payload['public_port'] ?? $serviceDatabase->public_port;
-        if ($isPublic && ! $publicPort) {
+        // An explicit null clears the stored port, so it must not fall back to it here.
+        $publicPort = array_key_exists('public_port', $payload) ? $payload['public_port'] : $serviceDatabase->public_port;
+        // Older versions stored public databases without a port; only a change of public access is checked.
+        $changesPublicAccess = array_key_exists('is_public', $payload) || array_key_exists('public_port', $payload);
+        if ($changesPublicAccess && $isPublic && ! $publicPort) {
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => ['public_port' => ['A public port is required when the database is public.']],
             ], 422);
         }
-        if ($isPublic && isPublicPortAlreadyUsed($server, $publicPort, $serviceDatabase->id)) {
+        if ($isPublic && $publicPort && isPublicPortAlreadyUsed($server, (int) $publicPort, $serviceDatabase->id)) {
             return response()->json(['message' => 'Public port already used by another database.'], 400);
         }
 
-        $shouldStartProxy = ($payload['is_public'] ?? null) === true && ! $serviceDatabase->is_public;
-        $shouldStopProxy = ($payload['is_public'] ?? null) === false && $serviceDatabase->is_public;
+        // The boolean rule also accepts 0, 1, "0", and "1".
+        $requestedPublic = array_key_exists('is_public', $payload) ? (bool) $payload['is_public'] : null;
+        $shouldStartProxy = $requestedPublic === true && ! $serviceDatabase->is_public;
+        $shouldStopProxy = $requestedPublic === false && $serviceDatabase->is_public;
 
         $serviceDatabase->fill($payload);
         $serviceDatabase->save();

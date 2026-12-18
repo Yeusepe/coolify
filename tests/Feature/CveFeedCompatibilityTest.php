@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__.'/../Support/CveFeedTestHelpers.php';
+
 use App\Services\CveNowService;
 use Illuminate\Support\Facades\Http;
 
@@ -45,6 +47,7 @@ it('uses the documented package check and preserves full advisory metadata and e
             'exploitation' => ['kev' => $kev],
         ]], 'missing' => []]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
 
     $report = app(CveNowService::class)->check(feedPackageInventory());
 
@@ -67,6 +70,7 @@ it('retains valid matches when optional full metadata is absent from the index',
         ]]]),
         'cve.now/api/v1/entries?*' => Http::response(['items' => [], 'missing' => ['GHSA-abcd-1234-5678']]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $report = app(CveNowService::class)->check(feedPackageInventory());
     expect($report['findings'][0])->toMatchArray(['score' => 0.0, 'known_exploited' => true, 'advisory_modified_at' => null]);
 });
@@ -76,12 +80,14 @@ it('marks unconfirmed coverage instead of claiming a complete clean scan', funct
         'checked' => 1, 'affected' => [], 'complete' => false,
         'packages' => [['ecosystem' => 'npm', 'name' => 'example', 'version' => '1.0.0', 'advisoryState' => 'unconfirmed']],
     ])]);
+    fakeQuietCveFeeds('zero-wire');
     $report = app(CveNowService::class)->check(feedPackageInventory());
     expect($report['warnings'])->toContain('CVE.now could not confirm advisory coverage for some submitted packages. An empty result is not an all-clear.');
 });
 
 it('rejects malformed, foreign, or incomplete package check responses', function (array $body) {
     Http::fake(['cve.now/api/v1/check' => Http::response($body)]);
+    fakeQuietCveFeeds('cve-entries');
     expect(fn () => app(CveNowService::class)->check(feedPackageInventory()))->toThrow(RuntimeException::class);
 })->with([
     'old JSON Feed' => [['version' => 'https://jsonfeed.org/version/1.1', 'items' => []]],
@@ -152,6 +158,7 @@ it('retains a package match when optional advisory detail fields are malformed',
         ]]]),
         'cve.now/api/v1/entries?*' => Http::response(['items' => [['id' => 'CVE-2026-12345', ...$metadata]], 'missing' => []]),
     ]);
+    fakeQuietCveFeeds('zero-wire');
     $report = app(CveNowService::class)->check(feedPackageInventory());
     expect($report['findings'][0])->toMatchArray(['id' => 'CVE-2026-12345', 'known_exploited' => true, 'fixed' => ['1.0.1']]);
     expect($report['warnings'])->toContain('Some full CVE.now advisory metadata is unavailable. Package matches are retained; existing image reviews may require revalidation.');

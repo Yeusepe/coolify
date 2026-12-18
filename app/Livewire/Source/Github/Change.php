@@ -6,12 +6,15 @@ use App\Jobs\GithubAppPermissionJob;
 use App\Models\GithubApp;
 use App\Models\PrivateKey;
 use App\Rules\SafeExternalUrl;
+use App\Support\DnsRecordHints;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Locked;
 use Livewire\Component;
 
 class Change extends Component
@@ -33,6 +36,8 @@ class Change extends Component
     public ?bool $default_permissions = true;
 
     public ?bool $preview_deployment_permissions = true;
+
+    public ?bool $deployment_status_permissions = true;
 
     public ?bool $administration = false;
 
@@ -79,6 +84,7 @@ class Change extends Component
 
     public $privateKeys;
 
+    #[Locked]
     public string $manifestState = '';
 
     public string $activeTab = 'general';
@@ -115,13 +121,13 @@ class Change extends Component
     public function updatingHtmlUrl(): void
     {
         $this->shouldDeriveApiUrlAfterHtmlUrlUpdate = blank($this->apiUrl)
-            || $this->apiUrl === githubApiUrlFromHtmlUrl($this->htmlUrl);
+            || $this->apiUrl === githubApiUrlFromHtmlUrlOrNull($this->htmlUrl);
     }
 
     public function updatedHtmlUrl(): void
     {
         if ($this->shouldDeriveApiUrlAfterHtmlUrlUpdate) {
-            $this->apiUrl = githubApiUrlFromHtmlUrl($this->htmlUrl);
+            $this->apiUrl = githubApiUrlFromHtmlUrlOrNull($this->htmlUrl) ?? '';
         }
     }
 
@@ -134,11 +140,6 @@ class Change extends Component
     {
         if ($toModel) {
             // Sync TO model (before save)
-            $this->organization = normalizeGithubOrganization($this->organization);
-            $this->apiUrl = filled($this->apiUrl)
-                ? $this->apiUrl
-                : githubApiUrlFromHtmlUrl($this->htmlUrl);
-
             $this->github_app->name = $this->name;
             $this->github_app->organization = $this->organization;
             $this->github_app->api_url = $this->apiUrl;
@@ -190,6 +191,7 @@ class Change extends Component
             'action' => $action,
             'github_app_id' => $this->github_app->id,
             'team_id' => $this->github_app->team_id,
+            'user_id' => auth()->id(),
         ], now()->addMinutes(60));
 
         return $state;
@@ -198,7 +200,7 @@ class Change extends Component
     public function checkPermissions()
     {
         try {
-            $this->authorize('view', $this->github_app);
+            $this->authorize('update', $this->github_app);
 
             // Validate required fields before attempting to fetch permissions
             $missingFields = [];
@@ -251,7 +253,7 @@ class Change extends Component
     public function testConnection()
     {
         try {
-            $this->authorize('view', $this->github_app);
+            $this->authorize('update', $this->github_app);
 
             if (! $this->github_app->isConnected()) {
                 $this->dispatch('error', 'GitHub App is not fully set up. Please complete installation first.');
@@ -320,13 +322,18 @@ class Change extends Component
             // Override name with kebab case for display
             $this->name = str($this->github_app->name)->kebab();
             $this->fqdn = $settings->fqdn;
-            $this->manifestState = $this->createGithubAppSetupState('manifest');
-
-            if ($settings->public_ipv4) {
-                $this->ipv4 = 'http://'.$settings->public_ipv4.':'.config('app.port');
+            if (auth()->user()->can('update', $this->github_app)) {
+                $this->manifestState = $this->createGithubAppSetupState('manifest');
             }
-            if ($settings->public_ipv6) {
-                $this->ipv6 = 'http://'.formatHostForUrl($settings->public_ipv6).':'.config('app.port');
+
+            // On cloud, the instance IPs are the addresses of the Coolify hosts. Do not send them to the browser.
+            if (! isCloud()) {
+                if ($settings->public_ipv4) {
+                    $this->ipv4 = 'http://'.$settings->public_ipv4.':'.config('app.port');
+                }
+                if ($settings->public_ipv6) {
+                    $this->ipv6 = 'http://'.formatHostForUrl($settings->public_ipv6).':'.config('app.port');
+                }
             }
             if ($this->github_app->installation_id && session('from')) {
                 $source_id = data_get(session('from'), 'source_id');
@@ -371,6 +378,23 @@ class Change extends Component
         }
     }
 
+    /**
+     * Whether GitHub can reach one of the instance endpoints. APP_URL stays http://localhost on a default install.
+     */
+    public function hasPublicWebhookEndpoint(): bool
+    {
+        if (filled($this->fqdn) || filled($this->ipv4) || filled($this->ipv6)) {
+            return true;
+        }
+
+        $host = strtolower(trim((string) parse_url((string) config('app.url'), PHP_URL_HOST), '[]'));
+        if ($host === '' || $host === 'localhost' || str_ends_with($host, '.localhost')) {
+            return false;
+        }
+
+        return filter_var($host, FILTER_VALIDATE_IP) === false || DnsRecordHints::isPublicAddress($host);
+    }
+
     public function getGithubAppNameUpdatePath()
     {
         return $this->github_app->settingsUrl();
@@ -380,10 +404,6 @@ class Change extends Component
     {
         try {
             $this->authorize('update', $this->github_app);
-
-            $this->github_app->app_id = $this->appId;
-            $this->github_app->private_key_id = $this->privateKeyId;
-            $this->github_app->unsetRelation('privateKey');
 
             if (! $this->appId) {
                 $this->dispatch('error', 'App ID is required before synchronizing the GitHub App name.');
@@ -397,6 +417,11 @@ class Change extends Component
                 return;
             }
 
+            // Set the pending values only after the checks: a later call in the same request can save or delete the model.
+            $this->github_app->app_id = $this->appId;
+            $this->github_app->private_key_id = $this->privateKeyId;
+            $this->github_app->unsetRelation('privateKey');
+
             $appSlug = syncGithubAppName($this->github_app, true);
 
             if ($appSlug) {
@@ -408,6 +433,17 @@ class Change extends Component
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
+    }
+
+    /**
+     * Trim the organization and derive a blank API URL from the HTML URL, before validation.
+     */
+    private function normalizeUrlFields(): void
+    {
+        $this->organization = normalizeGithubOrganization($this->organization);
+        $this->apiUrl = filled($this->apiUrl)
+            ? $this->apiUrl
+            : (githubApiUrlFromHtmlUrlOrNull($this->htmlUrl) ?? '');
     }
 
     private function authorizeSystemWideChange(): void
@@ -423,10 +459,7 @@ class Change extends Component
             $this->authorize('update', $this->github_app);
             $this->authorizeSystemWideChange();
 
-            $this->organization = normalizeGithubOrganization($this->organization);
-            $this->apiUrl = filled($this->apiUrl)
-                ? $this->apiUrl
-                : githubApiUrlFromHtmlUrl($this->htmlUrl);
+            $this->normalizeUrlFields();
             $this->validate();
 
             $this->syncData(true);
@@ -460,12 +493,15 @@ class Change extends Component
             $this->authorize('update', $this->github_app);
             $this->authorizeSystemWideChange();
 
-            $this->validateOnly('privateKeyId');
+            $this->normalizeUrlFields();
+            $this->validate(Arr::only($this->rules(), ['organization', 'apiUrl', 'htmlUrl', 'privateKeyId']));
 
             $this->syncData(true);
             $this->github_app->save();
             $this->isConnected = $this->github_app->isConnected();
             $this->dispatch('success', 'Github App updated.');
+        } catch (ValidationException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }

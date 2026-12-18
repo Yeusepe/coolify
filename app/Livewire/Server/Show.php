@@ -2,7 +2,6 @@
 
 namespace App\Livewire\Server;
 
-use App\Actions\Server\StopSentinel;
 use App\Enums\ServerRole;
 use App\Events\ServerReachabilityChanged;
 use App\Models\CloudProviderToken;
@@ -42,6 +41,10 @@ class Show extends Component
     public ?string $validationLogs = null;
 
     public ?string $wildcardDomain = null;
+
+    public ?string $publicIpv4 = null;
+
+    public ?string $publicIpv6 = null;
 
     public bool $isReachable;
 
@@ -160,6 +163,8 @@ class Show extends Component
             'connectionTimeout' => 'required|integer|min:1|max:300',
             'validationLogs' => 'nullable',
             'wildcardDomain' => 'nullable|url',
+            'publicIpv4' => 'nullable|ipv4',
+            'publicIpv6' => 'nullable|ipv6',
             'isReachable' => 'required',
             'isUsable' => 'required',
             'isSwarmManager' => 'required',
@@ -191,6 +196,8 @@ class Show extends Component
                 'connectionTimeout.min' => 'The SSH Connection Timeout must be at least 1 second.',
                 'connectionTimeout.max' => 'The SSH Connection Timeout must not exceed 300 seconds.',
                 'wildcardDomain.url' => 'The Wildcard Domain must be a valid URL.',
+                'publicIpv4.ipv4' => 'The Public IPv4 must be a valid IPv4 address.',
+                'publicIpv6.ipv6' => 'The Public IPv6 must be a valid IPv6 address.',
                 'sentinelToken.required' => 'The Sentinel Token field is required.',
                 'sentinelMetricsRefreshRateSeconds.required' => 'The Metrics Refresh Rate field is required.',
                 'sentinelMetricsRefreshRateSeconds.integer' => 'The Metrics Refresh Rate must be an integer.',
@@ -269,6 +276,10 @@ class Show extends Component
 
             $this->server->settings->connection_timeout = $this->connectionTimeout;
             $this->server->settings->wildcard_domain = $this->wildcardDomain;
+            if (! $this->server->isLocalhost()) {
+                $this->server->settings->public_ipv4 = $this->publicIpv4;
+                $this->server->settings->public_ipv6 = $this->publicIpv6;
+            }
             // The role is only changed through requestServerRoleChange()/confirmServerRoleChange().
             $this->serverRole = $this->server->settings->effectiveServerRole()->value;
             $this->server->settings->is_metrics_enabled = $this->isMetricsEnabled;
@@ -298,6 +309,8 @@ class Show extends Component
             $this->connectionTimeout = $this->server->settings->connection_timeout;
 
             $this->wildcardDomain = $this->server->settings->wildcard_domain;
+            $this->publicIpv4 = $this->server->settings->public_ipv4;
+            $this->publicIpv6 = $this->server->settings->public_ipv6;
             $this->isReachable = $this->server->settings->is_reachable;
             $this->isUsable = $this->server->settings->is_usable;
             $this->isSwarmManager = $this->server->settings->is_swarm_manager;
@@ -460,7 +473,10 @@ class Show extends Component
                 ServerReachabilityChanged::dispatch($this->server);
                 $this->server->gatherServerMetadata();
                 $this->server->refresh();
+                $this->dispatch('refreshServerShow')->to(Navbar::class);
             } else {
+                $this->isReachable = $this->server->settings->is_reachable;
+                $this->dispatch('refreshServerShow')->to(Navbar::class);
                 $this->dispatch('error', 'Server is not reachable.', 'Please validate your configuration and connection.<br><br>Check this <a target="_blank" class="underline" href="https://coolify.io/docs/knowledge-base/server/openssh">documentation</a> for further help. <br><br>Error: '.$error);
 
                 return;
@@ -524,13 +540,6 @@ class Show extends Component
                 return;
             }
 
-            if ($newRole === ServerRole::DEPLOYMENT && ! Server::buildServers($this->server->team_id)->whereKeyNot($this->server->id)->exists()) {
-                $this->serverRole = $currentRole->value;
-                $this->dispatch('error', 'Add a usable build server before you set this server to deployments only.');
-
-                return;
-            }
-
             if ($newRole === ServerRole::BOTH && $currentRole !== ServerRole::BOTH) {
                 $this->pendingServerRole = $newRole->value;
                 $this->serverRole = $currentRole->value;
@@ -559,14 +568,17 @@ class Show extends Component
 
     private function saveServerRole(ServerRole $role): void
     {
+        $settings = $this->server->settings;
+        // Read before the new role is set: the settings model turns Sentinel off when it saves a build server.
+        $disablesSentinel = $role === ServerRole::BUILD && ($settings->is_metrics_enabled || $settings->is_sentinel_enabled);
         $this->serverRole = $role->value;
-        $this->server->settings->server_role = $role;
-        $this->server->settings->is_build_server = $role === ServerRole::BUILD;
-        if ($role === ServerRole::BUILD && $this->server->isSentinelEnabled()) {
+        $settings->server_role = $role;
+        $settings->is_build_server = $role === ServerRole::BUILD;
+        if ($role === ServerRole::BUILD) {
             $this->isMetricsEnabled = false;
             $this->isSentinelDebugEnabled = false;
-            $this->server->settings->is_sentinel_enabled = false;
-            StopSentinel::dispatch($this->server);
+        }
+        if ($disablesSentinel) {
             $this->dispatch('info', 'Sentinel has been disabled as build servers cannot run Sentinel.');
         }
         $this->submit();
@@ -738,10 +750,15 @@ class Show extends Component
         // Refresh server data and only the display-only state that validation produces.
         // Never re-sync text-input properties via syncData() — would clobber any
         // unsaved typing (see coolify#6062 / #6354 / #9695).
+        $wasValidating = $this->isValidating;
         $this->server->refresh();
         $this->server->settings->refresh();
         $this->isValidating = $this->server->is_validating ?? false;
         $this->validationLogs = $this->server->validation_logs;
+        if ($wasValidating && ! $this->isValidating) {
+            // The dialog was opened for a background validation job, which does not drive its checkpoints.
+            $this->dispatch('background-validation-finished');
+        }
         $this->isReachable = $this->server->settings->is_reachable;
         $this->isUsable = $this->server->settings->is_usable;
 
@@ -928,7 +945,7 @@ class Show extends Component
 
     public function loadHostingerTokens(): void
     {
-        $this->availableHostingerTokens = CloudProviderToken::ownedByCurrentTeam()
+        $this->availableHostingerTokens = CloudProviderToken::where('team_id', $this->server->team_id)
             ->where('provider', 'hostinger')
             ->get();
     }
@@ -1318,7 +1335,7 @@ class Show extends Component
             }
 
             $updates = [
-                'cloud_provider_token_id' => $this->selectedHostingerTokenId,
+                'cloud_provider_token_id' => $token->id,
                 'hostinger_virtual_machine_id' => $virtualMachine['id'],
                 'hostinger_virtual_machine_status' => $virtualMachine['state'] ?? null,
             ];

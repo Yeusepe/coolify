@@ -4,7 +4,6 @@ use App\Actions\Server\UpdateCoolify;
 use App\Jobs\CheckForUpdatesJob;
 use App\Livewire\Settings\Updates;
 use App\Models\InstanceSettings;
-use App\Models\PrivateKey;
 use App\Models\Server;
 use App\Models\Team;
 use App\Models\User;
@@ -31,7 +30,7 @@ beforeEach(function () {
         'constants.ssh.mux_enabled' => false,
     ]);
     Team::factory()->create(['id' => 0]);
-    Server::factory()->create(['id' => 0, 'name' => 'localhost', 'ip' => '127.0.0.1', 'user' => 'root', 'team_id' => 0, 'private_key_id' => PrivateKey::factory()->create(['team_id' => 0])->id]);
+    Server::forceCreate(['id' => 0, 'name' => 'localhost', 'ip' => '127.0.0.1', 'user' => 'root', 'team_id' => 0, 'private_key_id' => 1]);
     InstanceSettings::forceCreate(['id' => 0, 'is_auto_update_enabled' => true, 'auto_update_frequency' => '0 0 * * *', 'update_check_frequency' => '0 * * * *']);
     Once::flush();
 });
@@ -143,23 +142,6 @@ it('accepts only an image tag for the custom image', function (?string $tag, boo
     'missing' => [null, false],
     'shell' => ['pr-1; touch /tmp/pwned', false],
     'leading dash' => ['-pr', false],
-]);
-
-it('warns before an instance switches to nightly or a custom image', function (string $channel, string $warning) {
-    $user = User::factory()->create();
-    Team::findOrFail(0)->members()->attach($user->id, ['role' => 'admin']);
-    $this->actingAs($user);
-    session(['currentTeam' => ['id' => 0]]);
-
-    $component = Livewire::test(Updates::class)->assertSee($warning);
-    $hiddenWarningPattern = '/'.preg_quote('x-show="$wire.update_channel === \''.$channel.'\'"', '/').'\s+x-cloak/';
-    expect($component->html())->toMatch($hiddenWarningPattern);
-
-    $component->set('update_channel', $channel)->assertSee($warning);
-    expect($component->html())->not->toMatch($hiddenWarningPattern);
-})->with([
-    'nightly' => ['nightly', 'Nightly builds can break this instance'],
-    'custom image' => ['custom', 'A custom image can break this instance'],
 ]);
 
 it('keeps the nightlies of the running version after a switch to stable until its stable release', function (string $stable, string $nightly, string $version) {

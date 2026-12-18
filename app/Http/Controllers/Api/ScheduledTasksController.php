@@ -23,17 +23,20 @@ class ScheduledTasksController extends Controller
             'team_id',
             'application_id',
             'service_id',
+            // The permission check loads the parent resource; it must not be serialized with the task.
+            'application',
+            'service',
         ]);
-        if (! $this->canReadSensitive()) {
+        if (! $this->canReadSensitive($task)) {
             $task->makeHidden(['command']);
         }
 
         return serializeApiResponse($task);
     }
 
-    private function canReadSensitive(): bool
+    private function canReadSensitive(ScheduledTask $task): bool
     {
-        return request()->attributes->get('can_read_sensitive', false) === true;
+        return canReadResourceSecretsFromApi($task->application ?? $task->service);
     }
 
     /**
@@ -205,7 +208,13 @@ class ScheduledTasksController extends Controller
             return $response;
         }
 
-        $task->update($request->only($allowedFields));
+        $task->fill($request->only($allowedFields));
+        $changedFields = auditChangedFields($task);
+        $task->save();
+
+        if ($changedFields === []) {
+            return response()->json($this->removeSensitiveData($task), 200);
+        }
 
         auditLog('api.scheduled_task.updated', [
             'team_id' => getTeamIdFromToken(),
@@ -213,7 +222,7 @@ class ScheduledTasksController extends Controller
             'task_name' => $task->name,
             'resource_type' => $resource instanceof Application ? 'application' : 'service',
             'resource_uuid' => $resource->uuid,
-            'changed_fields' => array_values(array_intersect($allowedFields, array_keys($request->all()))),
+            'changed_fields' => $changedFields,
         ]);
 
         return response()->json($this->removeSensitiveData($task), 200);
@@ -252,9 +261,9 @@ class ScheduledTasksController extends Controller
             return response()->json(['message' => 'Scheduled task not found.'], 404);
         }
 
-        $executions = $task->executions()->get()->map(function ($execution) {
+        $executions = $task->executions()->get()->map(function ($execution) use ($task) {
             $execution->makeHidden(['id', 'scheduled_task_id']);
-            if (! $this->canReadSensitive()) {
+            if (! $this->canReadSensitive($task)) {
                 $execution->makeHidden(['message']);
             }
 

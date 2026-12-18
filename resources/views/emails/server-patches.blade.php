@@ -14,6 +14,10 @@ Server security needs attention on {{ $name }}.
 - Total Updates: {{ $total_updates }}
 @if (isset($security_updates))
 - Security Updates: {{ $security_updates }}
+- Other Updates: {{ max(0, $total_updates - $security_updates) }}
+@endif
+@if (isset($security_updates, $automatic_security_updates_time))
+- Automatic security updates are configured to install security updates every day at {{ $automatic_security_updates_time }} (server time). Other updates are not installed automatically.
 @endif
 @if ($reboot_required ?? false)
 - A reboot is required to apply installed updates.

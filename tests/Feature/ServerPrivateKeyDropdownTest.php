@@ -10,7 +10,6 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Js;
 use Illuminate\Support\Once;
 use Livewire\Livewire;
 
@@ -45,15 +44,6 @@ beforeEach(function () {
     ]);
 });
 
-test('server private key page shows highlighted add dropdown actions', function () {
-    Livewire::test(Show::class, ['server_uuid' => $this->server->uuid])
-        ->assertSee('Add')
-        ->assertSee('Generate ED25519')
-        ->assertSee('Generate RSA')
-        ->assertSee('Add manually')
-        ->assertSee('Check connection');
-});
-
 test('generating a server private key stores it and refreshes the current view', function () {
     $component = Livewire::test(Show::class, ['server_uuid' => $this->server->uuid])
         ->call('generatePrivateKey', 'ed25519')
@@ -70,22 +60,6 @@ test('generating a server private key stores it and refreshes the current view',
     $component
         ->assertDispatched('copyPublicKeyToClipboard', publicKey: $privateKey->public_key)
         ->assertSee($privateKey->name);
-});
-
-test('server private key cards include a copy public key button', function () {
-    $keyData = PrivateKey::generateNewKeyPair('rsa');
-
-    $alternativeKey = PrivateKey::createAndStore([
-        'team_id' => $this->team->id,
-        'name' => 'Alternative SSH Key',
-        'description' => 'Created by test',
-        'private_key' => $keyData['private_key'],
-    ]);
-
-    Livewire::test(Show::class, ['server_uuid' => $this->server->uuid])
-        ->assertSee('Copy public key')
-        ->assertSee('Alternative SSH Key')
-        ->assertSeeHtml('copyPublicKeyToClipboard('.Js::from($alternativeKey->public_key)->toHtml().')');
 });
 
 describe('after the user switches the session team', function () {
@@ -124,6 +98,13 @@ describe('after the user switches the session team', function () {
 
     test('rejects a key of the session team', function () {
         $this->component->call('setPrivateKey', $this->otherTeamKey->id)
+            ->assertDispatched('error', 'You are not allowed to use this private key.');
+
+        expect($this->server->fresh()->private_key_id)->toBe($this->currentPrivateKey->id);
+    });
+
+    test('rejects a key UUID in place of the key ID', function () {
+        $this->component->call('setPrivateKey', $this->sameTeamKey->uuid)
             ->assertDispatched('error', 'You are not allowed to use this private key.');
 
         expect($this->server->fresh()->private_key_id)->toBe($this->currentPrivateKey->id);

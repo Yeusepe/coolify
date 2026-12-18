@@ -2,7 +2,7 @@
     <x-slot:title>{{ $server->name }} > Vulnerabilities | racconify</x-slot>
     <livewire:server.navbar :server="$server" />
     <div class="server-settings-workspace application-settings-workspace mt-4 grid w-full min-w-0 gap-8 lg:mt-0 xl:grid-cols-[210px_minmax(0,1fr)]">
-        <x-server.sidebar :server="$server" activeMenu="security" />
+        <x-server.sidebar :server="$server" activeMenu="security" activeSubMenu="cve-now" />
         <div class="application-settings-form flex min-w-0 flex-col gap-6">
             <x-application.settings-section title="Vulnerabilities" helper="Installed software checked against CVE.now, with Enclave intelligence and Cloudflare Zero Wire briefings.">
                 <x-slot:actions><x-forms.button wire:click="refreshReport" :disabled="$pending || !$enabled">{{ $pending ? 'Check in progress' : 'Check now' }}</x-forms.button></x-slot:actions>

@@ -12,6 +12,7 @@ use App\Models\ServiceApplication;
 use App\Models\ServiceDatabase;
 use App\Support\ValidationPatterns;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Livewire\Attributes\Computed;
 use Livewire\Component;
 
 class All extends Component
@@ -24,7 +25,7 @@ class All extends Component
     /**
      * Editable form state keyed by storage id.
      *
-     * @var array<int|string, array{name: string, mountPath: string, isPreviewSuffixEnabled: bool, isReadOnly: bool, isShared: bool, canDeleteStale: bool, replacedExternalVolume: ?string, ignoresDriverOptions: bool, canDeleteToApplyDriverOptions: bool, usedByContainers: list<string>}>
+     * @var array<int|string, array{name: string, mountPath: string, isPreviewSuffixEnabled: bool, isReadOnly: bool, isShared: bool, canDeleteStale: bool, replacedExternalVolume: ?string, replacedHostPath: ?string, ignoresDriverOptions: bool, canDeleteToApplyDriverOptions: bool, usedByContainers: list<string>}>
      */
     public array $forms = [];
 
@@ -222,7 +223,8 @@ class All extends Component
     /**
      * @return array<int, LocalPersistentVolume>
      */
-    public function getStoragesProperty(): array
+    #[Computed]
+    public function storages(): array
     {
         return $this->resource->persistentStorages
             ->sortBy('id')
@@ -247,6 +249,7 @@ class All extends Component
                     && ! $storage->isDeclaredInCompose(),
                 'canDeleteToApplyDriverOptions' => $this->canUpdate && $ignoresDriverOptions,
                 'replacedExternalVolume' => $this->isComposeOrService ? $storage->replacedExternalComposeVolume() : null,
+                'replacedHostPath' => $this->isComposeOrService ? $storage->replacedComposeHostPath() : null,
                 'ignoresDriverOptions' => $ignoresDriverOptions,
                 'usedByContainers' => [],
             ];
@@ -269,7 +272,7 @@ class All extends Component
             ? $this->resource->destination->server
             : $this->resource->service->server;
         try {
-            $output = (string) instant_remote_process(["docker ps -a --no-trunc --format '{{.Names}} {{.Mounts}}'"], $server, false, maxAttempts: 1);
+            $output = (string) instant_remote_process([remoteCommandWithTimeout("docker ps -a --no-trunc --format '{{.Names}} {{.Mounts}}'", 30)], $server, false, timeout: 45, maxAttempts: 1);
         } catch (\Throwable) {
             return;
         }
@@ -366,13 +369,11 @@ class All extends Component
     {
         $this->validate([
             "forms.{$storageId}.name" => ValidationPatterns::volumeNameRules(),
-            "forms.{$storageId}.mountPath" => ['required', 'string', 'regex:'.ValidationPatterns::DIRECTORY_PATH_PATTERN],
+            "forms.{$storageId}.mountPath" => ['required', ...ValidationPatterns::volumeMountPathRules()],
             "forms.{$storageId}.isPreviewSuffixEnabled" => 'required|boolean',
         ], array_merge(
             ValidationPatterns::volumeNameMessages(),
-            [
-                "forms.{$storageId}.mountPath.regex" => 'Mount path must start with / and only contain safe path characters.',
-            ]
+            ValidationPatterns::volumeMountPathMessages("forms.{$storageId}.mountPath")
         ), [
             "forms.{$storageId}.name" => 'name',
             "forms.{$storageId}.mountPath" => 'mount',

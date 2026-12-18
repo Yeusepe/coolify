@@ -8,6 +8,7 @@ use App\Actions\Service\StartService;
 use App\Enums\ApplicationDeploymentStatus;
 use App\Enums\CancelPreviousDeployments;
 use App\Http\Controllers\Controller;
+use App\Jobs\SyncGithubDeploymentJob;
 use App\Models\Application;
 use App\Models\ApplicationDeploymentQueue;
 use App\Models\ApplicationPreview;
@@ -16,15 +17,21 @@ use App\Models\Service;
 use App\Models\Tag;
 use App\Services\Access\AccessResolver;
 use App\Support\ResourceStartActivity;
+use App\Support\ValidationPatterns;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
 use OpenApi\Attributes as OA;
 
 class DeployController extends Controller
 {
+    /**
+     * The most distinct UUIDs or tags in one deploy request. Each one costs database lookups before any check.
+     */
+    private const MAX_DEPLOY_TARGETS = 100;
+
     private function removeSensitiveData($deployment)
     {
-        if (request()->attributes->get('can_read_sensitive', false) === false) {
+        if (! canReadResourceSecretsFromApi($deployment->application)) {
             $deployment->makeHidden([
                 'logs',
             ]);
@@ -33,6 +40,8 @@ class DeployController extends Controller
                 'logs',
             ]);
         }
+        // The checks above load the application with its project, team, and server. They are not part of a deployment.
+        $deployment->unsetRelation('application');
 
         return serializeApiResponse($deployment);
     }
@@ -198,14 +207,14 @@ class DeployController extends Controller
             ),
             new OA\Response(
                 response: 403,
-                description: 'User doesn\'t have permission to cancel this deployment.',
+                description: 'The token has no deploy permission, or the user has no access to the application. A deployment of another team returns 404.',
                 content: [
                     new OA\MediaType(
                         mediaType: 'application/json',
                         schema: new OA\Schema(
                             type: 'object',
                             properties: [
-                                'message' => ['type' => 'string', 'example' => 'You do not have permission to cancel this deployment.'],
+                                'message' => ['type' => 'string', 'example' => 'Missing required permissions: deploy'],
                             ]
                         )
                     ),
@@ -237,7 +246,7 @@ class DeployController extends Controller
         // Include soft-deleted apps so in-flight deploys stay cancellable.
         $application = $deployment->application()->withTrashed()->first();
         if (! $application || data_get($application->team(), 'id') !== (int) $teamId) {
-            return response()->json(['message' => 'You do not have permission to cancel this deployment.'], 403);
+            return response()->json(['message' => 'Deployment not found.'], 404);
         }
         // For an actor limited by access grants, deployments of applications outside the grants do not exist.
         // Soft-deleted applications stay included so a deploy that runs during a delete can still be cancelled.
@@ -265,7 +274,7 @@ class DeployController extends Controller
             // Mark deployment as cancelled
             $updated = ApplicationDeploymentQueue::whereKey($deployment->getKey())
                 ->whereIn('status', $cancellableStatuses)
-                ->update(['status' => ApplicationDeploymentStatus::CANCELLED_BY_USER->value]);
+                ->update(['status' => ApplicationDeploymentStatus::CANCELLED_BY_USER->value, 'finished_at' => now()]);
 
             if ($updated !== 1) {
                 $deployment->refresh();
@@ -277,6 +286,13 @@ class DeployController extends Controller
 
             $deployment->status = ApplicationDeploymentStatus::CANCELLED_BY_USER->value;
             $cancelled = true;
+
+            try {
+                // The query update above fires no model event.
+                SyncGithubDeploymentJob::dispatchFor($deployment);
+            } catch (\Throwable $e) {
+                \Log::warning("Failed to queue the GitHub deployment sync for cancelled deployment {$deployment->id}: {$e->getMessage()}");
+            }
 
             try {
                 $deployment->addLogEntry('Deployment cancelled by user via API.', 'stderr');
@@ -323,12 +339,12 @@ class DeployController extends Controller
         ],
         tags: ['Deployments'],
         parameters: [
-            new OA\Parameter(name: 'tag', in: 'query', description: 'Tag name(s). Comma separated list is also accepted.', schema: new OA\Schema(type: 'string')),
-            new OA\Parameter(name: 'uuid', in: 'query', description: 'Resource UUID(s). Comma separated list is also accepted.', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'tag', in: 'query', description: 'Tag name(s). Comma separated list of at most 100 tags is also accepted.', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'uuid', in: 'query', description: 'Resource UUID(s). Comma separated list of at most 100 UUIDs is also accepted.', schema: new OA\Schema(type: 'string')),
             new OA\Parameter(name: 'force', in: 'query', description: 'Force rebuild (without cache)', schema: new OA\Schema(type: 'boolean')),
             new OA\Parameter(name: 'pr', in: 'query', description: 'Pull Request Id for deploying specific PR builds. Cannot be used with tag parameter.', schema: new OA\Schema(type: 'integer', maximum: 2147483647)),
             new OA\Parameter(name: 'pull_request_id', in: 'query', description: 'Preview deployment identifier. Alias of pr.', schema: new OA\Schema(type: 'integer', maximum: 2147483647)),
-            new OA\Parameter(name: 'docker_tag', in: 'query', description: 'Docker image tag for Docker Image preview deployments. Requires pull_request_id.', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'docker_tag', in: 'query', description: 'Docker image tag for Docker Image preview deployments. Requires pull_request_id. Opening a preview or changing its tag also needs the write permission.', schema: new OA\Schema(type: 'string')),
             new OA\Parameter(name: 'cancel_previous', in: 'query', description: 'Cancel the older webhook, API, and MCP deployments of the same application, pull request, and server. `queued` cancels the ones that wait in the queue. `building` also stops the ones that are still building; a deployment that already started to replace containers always finishes. Manual, restart, and rollback deployments are never cancelled. Default: `none`.', schema: new OA\Schema(type: 'string', enum: ['none', 'queued', 'building'], default: 'none')),
         ],
 
@@ -397,6 +413,9 @@ class DeployController extends Controller
         if ($tags && $pr) {
             return response()->json(['message' => 'You can only use tag or pr, not both.'], 400);
         }
+        if (! ValidationPatterns::isValidDockerImageTag($dockerTag, allowVariables: false)) {
+            return response()->json(['message' => 'docker_tag must be a valid Docker tag: letters, digits, underscores, periods, and dashes, at most 128 characters.'], 400);
+        }
         if ($dockerTag && $pr === 0) {
             return response()->json(['message' => 'docker_tag requires pull_request_id.'], 400);
         }
@@ -414,11 +433,14 @@ class DeployController extends Controller
 
     private function by_uuids(string $uuid, int $teamId, bool $force = false, int $pr = 0, ?string $dockerTag = null, CancelPreviousDeployments $cancelPrevious = CancelPreviousDeployments::NONE)
     {
-        $uuids = explode(',', $uuid);
-        $uuids = collect(array_filter($uuids));
+        // array_unique compares the values as text, so each distinct UUID stays.
+        $uuids = collect(array_unique(array_filter(explode(',', $uuid))));
 
         if (count($uuids) === 0) {
             return response()->json(['message' => 'No UUIDs provided.'], 400);
+        }
+        if (count($uuids) > self::MAX_DEPLOY_TARGETS) {
+            return response()->json(['message' => 'Too many UUIDs. Deploy at most '.self::MAX_DEPLOY_TARGETS.' resources in one request.'], 400);
         }
         $deployments = collect();
         $payload = collect();
@@ -429,7 +451,19 @@ class DeployController extends Controller
                 $preview = null;
                 if ($pr !== 0) {
                     if ($resource instanceof Application && $resource->build_pack === 'dockerimage') {
-                        $preview = $this->upsertDockerImagePreview($resource, $pr, $dockerTag);
+                        if (! auth()->user()?->can('deploy', $resource)) {
+                            $deployments->push(['message' => 'Unauthorized to deploy this application.', 'resource_uuid' => $uuid]);
+
+                            continue;
+                        }
+                        $preview = $resource->previews()->where('pull_request_id', $pr)->first();
+                        $changesPreview = $dockerTag !== null && $dockerTag !== $preview?->docker_registry_image_tag;
+                        if ($changesPreview && ! $this->canChangePreview($resource)) {
+                            $deployments->push(['message' => 'Missing required permissions: write. Opening a preview or changing its docker tag needs the write permission.', 'resource_uuid' => $uuid]);
+
+                            continue;
+                        }
+                        $preview = $this->upsertDockerImagePreview($resource, $pr, $dockerTag, $preview);
                         $dockerTagForResource = $preview?->docker_registry_image_tag;
                     } else {
                         $preview = $resource->previews()->where('pull_request_id', $pr)->first();
@@ -463,11 +497,14 @@ class DeployController extends Controller
 
     public function by_tags(string $tags, int $team_id, bool $force = false, CancelPreviousDeployments $cancelPrevious = CancelPreviousDeployments::NONE)
     {
-        $tags = explode(',', $tags);
-        $tags = collect(array_filter($tags));
+        // array_unique compares the values as text, so tags such as 1.0 and 1.00 both stay.
+        $tags = collect(array_unique(array_filter(explode(',', $tags))));
 
         if (count($tags) === 0) {
             return response()->json(['message' => 'No TAGs provided.'], 400);
+        }
+        if (count($tags) > self::MAX_DEPLOY_TARGETS) {
+            return response()->json(['message' => 'Too many tags. Deploy at most '.self::MAX_DEPLOY_TARGETS.' tags in one request.'], 400);
         }
         $message = collect([]);
         $deployments = collect();
@@ -546,6 +583,7 @@ class DeployController extends Controller
                     return ['message' => $result['message'], 'deployment_uuid' => null, 'status' => 429];
                 } elseif ($result['status'] === 'skipped') {
                     $message = $result['message'];
+                    $deployment_uuid = $result['deployment_uuid'];
                 } else {
                     $message = "Application {$resource->name} deployment queued.";
                     auditLog('api.deployment.triggered', [
@@ -565,17 +603,21 @@ class DeployController extends Controller
                 } catch (AuthorizationException $e) {
                     return ['message' => 'Unauthorized to deploy this service.', 'deployment_uuid' => null];
                 }
-                StartService::run($resource);
+                StartService::run($resource, pullLatestImages: true);
                 $message = "Service {$resource->name} started. It could take a while, be patient.";
                 auditLog('api.service.deployed', [
+                    'team_id' => $resource->team()?->id,
                     'service_uuid' => $resource->uuid,
                     'service_name' => $resource->name,
                 ]);
                 break;
             default:
-                // Database resource - check authorization
+                // Only standalone databases start here. A service database starts with its service.
+                if (! in_array($resource::class, STANDALONE_DATABASE_MODELS, true)) {
+                    return ['message' => 'Unauthorized to start this database.', 'deployment_uuid' => null];
+                }
                 try {
-                    $this->authorize('manage', $resource);
+                    $this->authorize('deploy', $resource);
                 } catch (AuthorizationException $e) {
                     return ['message' => 'Unauthorized to start this database.', 'deployment_uuid' => null];
                 }
@@ -596,6 +638,7 @@ class DeployController extends Controller
 
                 $message = "Database {$resource->name} started.";
                 auditLog('api.database.started', [
+                    'team_id' => $resource->team()?->id,
                     'database_uuid' => $resource->uuid,
                     'database_name' => $resource->name,
                     'database_type' => $resource->getMorphClass(),
@@ -606,10 +649,18 @@ class DeployController extends Controller
         return ['message' => $message, 'deployment_uuid' => $deployment_uuid];
     }
 
-    private function upsertDockerImagePreview(Application $application, int $pullRequestId, ?string $dockerTag): ?ApplicationPreview
+    /**
+     * Opening a preview or changing its docker tag changes what runs, so it needs the write permission and the update policy, as in the UI.
+     */
+    private function canChangePreview(Application $application): bool
     {
-        $preview = $application->previews()->where('pull_request_id', $pullRequestId)->first();
+        $user = auth()->user();
 
+        return ($user->tokenCan('write') || $user->tokenCan('root')) && $user->can('update', $application);
+    }
+
+    private function upsertDockerImagePreview(Application $application, int $pullRequestId, ?string $dockerTag, ?ApplicationPreview $preview): ?ApplicationPreview
+    {
         if (! $preview && $dockerTag === null) {
             return null;
         }
@@ -681,12 +732,18 @@ class DeployController extends Controller
                 response: 200,
                 description: 'List application deployments by using the app uuid.',
                 content: [
-
                     new OA\MediaType(
                         mediaType: 'application/json',
                         schema: new OA\Schema(
-                            type: 'array',
-                            items: new OA\Items(ref: '#/components/schemas/Application'),
+                            type: 'object',
+                            properties: [
+                                new OA\Property(property: 'count', type: 'integer', description: 'Total number of deployments of the application.'),
+                                new OA\Property(
+                                    property: 'deployments',
+                                    type: 'array',
+                                    items: new OA\Items(ref: '#/components/schemas/ApplicationDeploymentQueue'),
+                                ),
+                            ],
                         )
                     ),
                 ]),
@@ -697,6 +754,10 @@ class DeployController extends Controller
             new OA\Response(
                 response: 400,
                 ref: '#/components/responses/400',
+            ),
+            new OA\Response(
+                response: 404,
+                ref: '#/components/responses/404',
             ),
         ]
     )]
@@ -722,14 +783,14 @@ class DeployController extends Controller
         $application = Application::ownedByCurrentTeamAPI($teamId)->where('uuid', $app_uuid)->first();
 
         if (is_null($application)) {
-            return response()->json(['message' => 'Application not found'], 404);
+            return response()->json(['message' => 'Application not found.'], 404);
         }
 
         // Check authorization to view application deployments
         $this->authorize('view', $application);
 
         $deployments = $application->deployments($skip, $take);
-        if ($request->attributes->get('can_read_sensitive', false) === true) {
+        if (canReadResourceSecretsFromApi($application)) {
             $deployments['deployments']->each->makeVisible(['logs']);
         }
 

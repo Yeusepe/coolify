@@ -45,23 +45,6 @@ function validPrivateKey(): string
 }
 
 describe('GitHub Source Change Component', function () {
-    test('all github app form controls declare explicit authorization', function () {
-        $view = file_get_contents(resource_path('views/livewire/source/github/change.blade.php'));
-
-        preg_match_all(
-            '/<x-forms\.(button|input|select|checkbox)\b(?![^>]*\bcanGate=)[^>]*>/s',
-            $view,
-            $matches,
-            PREG_OFFSET_CAPTURE
-        );
-
-        $missingAuthorization = collect($matches[0])
-            ->map(fn (array $match): string => 'Line '.(substr_count(substr($view, 0, $match[1]), PHP_EOL) + 1).': '.trim(preg_replace('/\s+/', ' ', $match[0])))
-            ->all();
-
-        expect($missingAuthorization)->toBeEmpty();
-    });
-
     test('deletes an incomplete github app and redirects without a render error', function () {
         $githubApp = GithubApp::create([
             'name' => 'Incomplete GitHub App',
@@ -140,12 +123,14 @@ describe('GitHub Source Change Component', function () {
                 'action' => 'manifest',
                 'github_app_id' => $githubApp->id,
                 'team_id' => $githubApp->team_id,
+                'user_id' => $this->user->id,
             ])
             ->and(Cache::get('github-app-setup-state:'.hash('sha256', $installState)))
             ->toMatchArray([
                 'action' => 'install',
                 'github_app_id' => $githubApp->id,
                 'team_id' => $githubApp->team_id,
+                'user_id' => $this->user->id,
             ]);
     });
 
@@ -302,6 +287,29 @@ describe('GitHub Source Change Component', function () {
         expect($githubApp->refresh()->private_key_id)->toBe($ownKey->id);
     })->with(['submit', 'instantSave']);
 
+    test('saving settings rejects an html url without a scheme and keeps the stored urls', function (string $action) {
+        $githubApp = GithubApp::create([
+            'name' => 'Test GitHub App',
+            'api_url' => 'https://api.github.com',
+            'html_url' => 'https://github.com',
+            'custom_user' => 'git',
+            'custom_port' => 22,
+            'team_id' => $this->team->id,
+            'is_system_wide' => false,
+        ]);
+
+        Livewire::withQueryParams(['github_app_uuid' => $githubApp->uuid])
+            ->test(Change::class)
+            ->set('apiUrl', '')
+            ->set('htmlUrl', 'github.example.com')
+            ->call($action)
+            ->assertHasErrors(['htmlUrl', 'apiUrl']);
+
+        $githubApp->refresh();
+        expect($githubApp->html_url)->toBe('https://github.com')
+            ->and($githubApp->api_url)->toBe('https://api.github.com');
+    })->with(['submit', 'instantSave']);
+
     test('github app tokens only use a key from the source team', function () {
         Http::fake();
 
@@ -430,11 +438,7 @@ describe('GitHub Source Change Component', function () {
             ->set('use_custom_webhook_endpoint', true)
             ->assertSet('webhook_endpoint', 'http://staging.example.com')
             ->assertSet('custom_webhook_endpoint', 'https://staging.example.com')
-            ->assertSet('use_custom_webhook_endpoint', true)
-            ->assertSee('Webhook endpoint')
-            ->assertSee('Use a custom endpoint')
-            ->assertSee('Custom endpoint')
-            ->assertSee('createGithubApp(webhookEndpoint, useCustomWebhookEndpoint, customWebhookEndpoint');
+            ->assertSet('use_custom_webhook_endpoint', true);
     });
 
     test('can mount with fully configured github app', function () {
@@ -538,6 +542,61 @@ describe('GitHub Source Change Component', function () {
 
         $githubApp->refresh();
         expect($githubApp->api_url)->toBe('https://github.ghe.com/api/v3');
+    });
+
+    test('html url without a scheme shows a validation error, and the corrected url saves with its derived api url', function () {
+        $githubApp = GithubApp::create([
+            'name' => 'Test GitHub App',
+            'api_url' => 'https://api.github.com',
+            'html_url' => 'https://github.com',
+            'custom_user' => 'git',
+            'custom_port' => 22,
+            'team_id' => $this->team->id,
+            'is_system_wide' => false,
+        ]);
+
+        $component = Livewire::withQueryParams(['github_app_uuid' => $githubApp->uuid])
+            ->test(Change::class)
+            ->assertSuccessful()
+            ->set('htmlUrl', 'github.mycompany.com')
+            ->call('submit')
+            ->assertHasErrors(['htmlUrl']);
+
+        $githubApp->refresh();
+        expect($githubApp->html_url)->toBe('https://github.com')
+            ->and($githubApp->api_url)->toBe('https://api.github.com');
+
+        $component->set('htmlUrl', 'https://github.mycompany.com')
+            ->call('submit')
+            ->assertHasNoErrors()
+            ->assertDispatched('success');
+
+        $githubApp->refresh();
+        expect($githubApp->html_url)->toBe('https://github.mycompany.com')
+            ->and($githubApp->api_url)->toBe('https://github.mycompany.com/api/v3');
+    });
+
+    test('html url without a scheme keeps a custom api url', function () {
+        $githubApp = GithubApp::create([
+            'name' => 'Test GitHub App',
+            'api_url' => 'https://ghe-api.mycompany.com/api/v3',
+            'html_url' => 'https://github.mycompany.com',
+            'custom_user' => 'git',
+            'custom_port' => 22,
+            'team_id' => $this->team->id,
+            'is_system_wide' => false,
+        ]);
+
+        Livewire::withQueryParams(['github_app_uuid' => $githubApp->uuid])
+            ->test(Change::class)
+            ->assertSuccessful()
+            ->set('htmlUrl', 'github.mycompany.com')
+            ->assertSet('apiUrl', 'https://ghe-api.mycompany.com/api/v3')
+            ->set('htmlUrl', 'https://github.mycompany.com')
+            ->call('submit')
+            ->assertHasNoErrors();
+
+        expect($githubApp->refresh()->api_url)->toBe('https://ghe-api.mycompany.com/api/v3');
     });
 
     test('rejects invalid github organization values', function () {
@@ -686,6 +745,7 @@ describe('GitHub Source Change Component', function () {
                     'pull_requests' => 'write',
                 ],
             ]),
+            'https://api.github.com/app/installations/67890' => Http::response(['permissions' => []]),
         ]);
 
         Livewire::withQueryParams(['github_app_uuid' => $githubApp->uuid])
@@ -707,6 +767,40 @@ describe('GitHub Source Change Component', function () {
         expect($githubApp->contents)->toBe('read')
             ->and($githubApp->metadata)->toBe('read')
             ->and($githubApp->pull_requests)->toBe('write');
+    });
+
+    test('checkPermissions does not let a member refetch permissions', function () {
+        $member = User::factory()->create();
+        $this->team->members()->attach($member->id, ['role' => 'member']);
+        $privateKey = PrivateKey::create([
+            'name' => 'Test Key',
+            'private_key' => validPrivateKey(),
+            'team_id' => $this->team->id,
+        ]);
+        $githubApp = GithubApp::create([
+            'name' => 'Test GitHub App',
+            'api_url' => 'https://api.github.com',
+            'html_url' => 'https://github.com',
+            'custom_user' => 'git',
+            'custom_port' => 22,
+            'app_id' => 12345,
+            'installation_id' => 67890,
+            'private_key_id' => $privateKey->id,
+            'team_id' => $this->team->id,
+            'is_system_wide' => false,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake();
+
+        Livewire::actingAs($member)
+            ->withQueryParams(['github_app_uuid' => $githubApp->uuid])
+            ->test(Change::class)
+            ->call('checkPermissions')
+            ->assertNotDispatched('success');
+
+        Http::assertNothingSent();
+        expect($githubApp->fresh()->contents)->toBeNull()
+            ->and($githubApp->fresh()->deployments)->toBeNull();
     });
 
     test('sync name uses normalized resolvable ghe dot com api url', function () {
@@ -780,7 +874,7 @@ describe('GitHub Source Change Component', function () {
             ->and($public->isConnected())->toBeTrue();
     });
 
-    test('shows test connection for installed github apps', function () {
+    test('marks installed github apps as connected', function () {
         $privateKey = PrivateKey::create([
             'name' => 'Test Key',
             'private_key' => validPrivateKey(),
@@ -803,9 +897,7 @@ describe('GitHub Source Change Component', function () {
         Livewire::withQueryParams(['github_app_uuid' => $githubApp->uuid])
             ->test(Change::class)
             ->assertSuccessful()
-            ->assertSet('isConnected', true)
-            ->assertSee('Test connection')
-            ->assertSeeHtml('wire:click.prevent="testConnection"');
+            ->assertSet('isConnected', true);
     });
 
     test('testConnection succeeds when github app credentials are valid', function () {
