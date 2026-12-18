@@ -408,6 +408,7 @@ class CveNowService
         }
         $version = ltrim($version, 'v');
         $fixed = [];
+        $ranges = [];
         foreach (is_array($entry['fixedInByProduct'] ?? null) ? $entry['fixedInByProduct'] : [] as $group) {
             if (is_array($group) && is_string($group['product'] ?? null) && in_array(strtolower($group['product']), $products, true) && is_array($group['versions'] ?? null)) {
                 array_push($fixed, ...array_values($group['versions']));
@@ -418,6 +419,9 @@ class CveNowService
             if (is_string($product) && in_array(strtolower($product), $products, true) && is_array($affected['ranges'] ?? null)) {
                 foreach ($affected['ranges'] as $range) {
                     $fixed[] = is_array($range) ? ($range['fixed'] ?? null) : null;
+                    if (is_array($range)) {
+                        $ranges[] = $range;
+                    }
                 }
             }
         }
@@ -442,7 +446,24 @@ class CveNowService
                 $branchLength = min($branchLength, $shared + 1);
             }
             $branchLength = max(1, $branchLength);
-            if (array_slice($installed, 0, $branchLength) === array_slice($parts, 0, $branchLength) && version_compare($version, $release, '>=')) {
+            if (array_slice($installed, 0, $branchLength) === array_slice($parts, 0, $branchLength) && version_compare($version, $release, '>=')
+                && ! $this->reintroducedAfter($version, $release, $ranges)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a later affected range, introduced at or after a fix, contains the installed release again.
+     */
+    private function reintroducedAfter(string $version, string $release, array $ranges): bool
+    {
+        foreach ($ranges as $range) {
+            $introduced = $range['introduced'] ?? null;
+            if (is_string($introduced) && preg_match('/^v?\d+(?:\.\d+){0,3}$/', $introduced) && version_compare(ltrim($introduced, 'v'), $release, '>=')
+                && $this->inRanges($version, [$range]) === true) {
                 return true;
             }
         }

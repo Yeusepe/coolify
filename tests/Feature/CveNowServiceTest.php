@@ -286,6 +286,8 @@ it('treats runtimes at or past the vendor fix on their own release branch as not
     'OpenSSL 3.6 without a listed fix' => ['3.6.1', ['fixedInByProduct' => [['product' => 'OpenSSL', 'versions' => ['3.5.4', '3.0.18']]]], ['openssl'], false],
     'single fix keeps a newer minor branch' => ['8.5.11', ['fixedInByProduct' => [['product' => 'PHP', 'versions' => ['8.4.27']]]], ['php'], false],
     'affected range fix' => ['8.4.27', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.27']]]]], ['php'], true],
+    'release inside a range reintroduced after the fix' => ['8.4.29', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.28'], ['introduced' => '8.4.28', 'fixed' => '8.4.31']]]]], ['php'], false],
+    'release past the reintroduced range fix' => ['8.4.31', ['affected' => [['product' => 'PHP', 'ranges' => [['introduced' => '8.4.0', 'fixed' => '8.4.28'], ['introduced' => '8.4.28', 'fixed' => '8.4.31']]]]], ['php'], true],
     'unparsable installed release' => ['24.22.1-nightly', ['fixedInByProduct' => [['product' => 'Node.js', 'versions' => ['24.22.1']]]], ['node'], false],
 ]);
 

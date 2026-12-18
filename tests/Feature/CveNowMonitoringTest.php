@@ -537,6 +537,27 @@ it('alerts once when a public exploit appears later for a match in the daily sum
     Http::assertSentCount(2);
 });
 
+it('alerts when any installed version of a package runs on an internet-facing application', function () {
+    Storage::fake('local');
+    $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
+    cveNotificationApplication($server, 'Internal worker', null);
+    cveNotificationApplication($server, 'Public API', 'https://api.example.com');
+    Notification::fake();
+    Http::preventStrayRequests();
+    Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::response(['id' => 'CVE-2026-12345', 'exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]])]);
+    $service = cveNotificationService([
+        cveNotificationFinding(['version' => '1.0.0', 'contexts' => ['Internal worker']]),
+        cveNotificationFinding(['version' => '1.0.3', 'contexts' => ['Public API']]),
+    ]);
+
+    (new ServerVulnerabilityCheckJob($server))->handle($service);
+
+    Notification::assertSentTimes(VulnerabilitiesFound::class, 1);
+    Notification::assertSentTo($server->team, VulnerabilitiesFound::class, fn (VulnerabilitiesFound $notification) => ! $notification->digest && $notification->findings === [['id' => 'CVE-2026-12345']]);
+    expect($service->report($server))->toMatchArray(['digest_pending' => [], 'urgent_keys' => ['CVE-2026-12345|npm|example']]);
+});
+
 it('does not check announced findings again after the first run with stable keys', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
