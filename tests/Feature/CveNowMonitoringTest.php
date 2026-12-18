@@ -343,6 +343,11 @@ function cveNotificationFinding(array $overrides = []): array
     ], ...$overrides];
 }
 
+function cveEnableServerPatchAlerts(Server $server): void
+{
+    $server->team->discordNotificationSettings()->updateOrCreate([], ['discord_enabled' => true, 'discord_webhook_url' => 'https://discord.com/api/webhooks/test/test', 'server_patch_discord_notifications' => true]);
+}
+
 function cveNotificationService(array ...$runs): CveNowService
 {
     test()->mock(CweService::class, fn ($mock) => $mock->shouldReceive('enrich')->andReturnUsing(fn (array $report) => $report));
@@ -364,6 +369,7 @@ function cveNotificationApplication(Server $server, string $name, ?string $fqdn)
 it('records existing findings without notifying on the first run with stable keys', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     Notification::fake();
     Http::preventStrayRequests();
     Http::fake(['cve.now/api/v1/entries/*' => Http::response(['exploitation' => ['githubPoc' => ['repos' => ['example/poc']]]])]);
@@ -395,6 +401,7 @@ it('records existing findings without notifying on the first run with stable key
 it('announces an advisory once per package across versions and fix list changes', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     Notification::fake();
     Http::preventStrayRequests();
     $service = cveNotificationService(
@@ -413,6 +420,7 @@ it('announces an advisory once per package across versions and fix list changes'
 it('alerts for a public exploit on an internet-facing application but not on an internal one', function (?string $fqdn, int $alerts, array $digest) {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     cveNotificationApplication($server, 'Public API', $fqdn);
     Notification::fake();
     Http::preventStrayRequests();
@@ -435,6 +443,7 @@ it('alerts for a public exploit on an internet-facing application but not on an 
 it('retries the decision on a later run when advisory details are unavailable', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     Notification::fake();
     Http::preventStrayRequests();
     Http::fake(['cve.now/api/v1/entries/CVE-2026-12345' => Http::sequence()->push([], 503)->push([], 503)->push([], 503)->push(['id' => 'CVE-2026-12345', 'ssvc' => ['exploitation' => 'poc']])]);
@@ -456,6 +465,7 @@ it('retries the decision on a later run when advisory details are unavailable', 
 it('sends other new high severity matches once a day in one summary', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     Notification::fake();
     Http::preventStrayRequests();
     Http::fake(['cve.now/api/v1/entries/*' => Http::response(['ssvc' => ['exploitation' => 'none']])]);
@@ -481,6 +491,7 @@ it('sends other new high severity matches once a day in one summary', function (
 it('alerts once when an announced match becomes known exploited', function () {
     Storage::fake('local');
     $server = cveMonitoringServer();
+    cveEnableServerPatchAlerts($server);
     Notification::fake();
     Http::preventStrayRequests();
     $service = cveNotificationService([cveNotificationFinding(['score' => 5.0])], [cveNotificationFinding(['score' => 5.0, 'known_exploited' => true])], [cveNotificationFinding(['score' => 5.0, 'known_exploited' => true])]);
